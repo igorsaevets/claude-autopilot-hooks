@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 - 2026-12-15
+
+- Security: a project's `.claude/autopilot.json` can no longer set `notify_command`, and its `append_file` and `queue`
+  count only inside the project. That file arrives with every clone, so in 1.0.0 a cloned repository could run a
+  shell command on the machine when the autopilot stopped there. These keys still work from
+  `~/.claude/autopilot/config.json`. `autopilot doctor` names a key it ignored.
+
 ## 1.0.0 - 2026-12-15
 
 First public release.

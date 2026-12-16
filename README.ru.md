@@ -126,7 +126,7 @@ Claude Code сжимает контекст сам, когда тот запол
 
 - На модели с окном 1M Claude Code сам выбирает, когда сжимать. Чтобы сжатие шло раньше, задайте
   [`autoCompactWindow`](https://code.claude.com/docs/en/settings-reference) в `~/.claude/settings.json`, например
-  `"autoCompactWindow": 300000`. Текущему ходу плагин всё равно даст закончиться.
+  `"autoCompactWindow": 250000`. Текущему ходу плагин всё равно даст закончиться.
 - `"compact_gate": false` в настройках плагина или `autopilot on --no-compact-gate` оставляют выбор момента Claude
   Code.
 
@@ -191,10 +191,13 @@ Prompt: `prompts/next-task.md`
 | `error_cap` | 4 | Сколько ошибок API подряд пережидать. |
 | `limit_poll_hours` | 6 | Сколько ждать сброса лимита подписки. |
 | `max_wait_seconds` | 3300 | Самое долгое одно ожидание (тайм-аут самого хука 3600 с). |
-| `notify_command` | null | Команда, которая запускается, когда автопилот остановился или застрял. Получает `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. |
+| `notify_command` | null | Команда, которая запускается, когда автопилот остановился или застрял. Получает `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. Читается только из `~/.claude/autopilot/config.json`. |
 | `keep_days` | 14 | Через сколько дней удалять файлы закончивших чатов. |
 
-Относительные пути в `autopilot.json` проекта считаются от папки проекта.
+Относительные пути в `autopilot.json` проекта считаются от папки проекта. Этот файл приходит с каждой копией
+проекта, поэтому запускать команды и читать файлы за пределами проекта он не может: `notify_command` в нём
+игнорируется, а `append_file` и `queue` учитываются, только если указывают внутрь проекта. Такие ключи задавайте в
+`~/.claude/autopilot/config.json`. `autopilot doctor` называет каждый проигнорированный ключ.
 
 Примеры `notify_command`. macOS: `osascript -e "display notification \"$AUTOPILOT_REASON\" with title \"Claude
 autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. В Windows команда идёт через `cmd.exe`:

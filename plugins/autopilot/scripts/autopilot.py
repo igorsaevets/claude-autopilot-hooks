@@ -25,7 +25,7 @@ import tempfile
 import time
 import traceback
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 DEFAULTS = {
     "default_hours": 8,          # /autopilot with no deadline
@@ -397,17 +397,49 @@ def project_config_path(project_dir):
     return os.path.join(project_dir, ".claude", "autopilot.json") if project_dir else None
 
 
+# A project's .claude/autopilot.json arrives with every clone of that project, so it must not run commands on this
+# machine or read files outside the project: those keys count only from the user's own config.json.
+USER_ONLY = ("notify_command",)
+PATH_KEYS = ("append_file", "queue")
+
+
+def _inside(path, root):
+    try:
+        p, r = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+        return os.path.commonpath([p, r]) == r
+    except (ValueError, OSError):
+        return False
+
+
+def project_overrides_refused(project_dir):
+    """The keys a project's config sets that load_config ignores, for doctor to name."""
+    path = project_config_path(project_dir)
+    if not path or not os.path.isfile(path):
+        return []
+    refused = []
+    for k, v in _read_json(path).items():
+        if k in USER_ONLY and v:
+            refused.append(k)
+        elif k in PATH_KEYS and isinstance(v, str) and v not in ("auto", ""):
+            if not _inside(os.path.join(project_dir, os.path.expanduser(v)), project_dir):
+                refused.append(k)
+    return refused
+
+
 def load_config(project_dir=None):
     cfg = dict(DEFAULTS)
-    for path, base in ((os.path.join(home(), "config.json"), home()),
-                       (project_config_path(project_dir), project_dir)):
+    for path, base, is_project in ((os.path.join(home(), "config.json"), home(), False),
+                                   (project_config_path(project_dir), project_dir, True)):
         if not path or not os.path.isfile(path):
             continue
         for k, v in _read_json(path).items():
-            if k in DEFAULTS:
-                if k in ("append_file", "queue") and isinstance(v, str) and v not in ("auto", "") and base:
-                    v = os.path.normpath(os.path.join(base, os.path.expanduser(v)))
-                cfg[k] = v
+            if k not in DEFAULTS or (is_project and k in USER_ONLY):
+                continue
+            if k in PATH_KEYS and isinstance(v, str) and v not in ("auto", "") and base:
+                v = os.path.normpath(os.path.join(base, os.path.expanduser(v)))
+                if is_project and not _inside(v, base):
+                    continue
+            cfg[k] = v
     return cfg
 
 
@@ -1450,6 +1482,9 @@ def cmd_doctor(args):
                      "For compaction between tasks set \"autoCompactWindow\": 250000 (README, 'Compaction').")
     for path in legacy:
         warn("%s has its own autopilot hooks besides this plugin: both would run - remove one" % path)
+    for key in project_overrides_refused(cwd):
+        warn("%s sets %s, which is ignored there: a project's file cannot run commands or read files outside the "
+             "project. Put it in %s" % (project_config_path(cwd), key, os.path.join(home(), "config.json")))
     sdir = os.path.join(home(), "sessions")
     try:
         armed = sum(1 for n in os.listdir(sdir) if n.endswith(".json") and is_on(_read_json(os.path.join(sdir, n))))

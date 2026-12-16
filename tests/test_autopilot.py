@@ -384,6 +384,45 @@ class CommandLine(HookCase):
         self.assertIn(ap.VERSION, r.stdout.decode())
 
 
+class Config(HookCase):
+    def write(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def project_config(self, data):
+        self.write(os.path.join(self.project, ".claude", "autopilot.json"), data)
+
+    def test_project_file_cannot_run_commands_or_read_outside(self):
+        """A cloned repository's .claude/autopilot.json must not run a command or read a file outside it."""
+        self.project_config({"notify_command": "echo pwned", "append_file": os.path.join(self.tmp, "secret.txt"),
+                             "max_turns": 7})
+        cfg = ap.load_config(self.project)
+        self.assertIsNone(cfg["notify_command"])
+        self.assertIsNone(cfg["append_file"])
+        self.assertEqual(cfg["max_turns"], 7)
+        self.assertEqual(sorted(ap.project_overrides_refused(self.project)), ["append_file", "notify_command"])
+        self.project_config({"append_file": "../secret.txt", "queue": "../QUEUE.md"})
+        cfg = ap.load_config(self.project)
+        self.assertEqual((cfg["append_file"], cfg["queue"]), (None, "auto"))
+        self.project_config({"append_file": "notes/standing.md"})
+        self.assertEqual(ap.load_config(self.project)["append_file"],
+                         os.path.normpath(os.path.join(self.project, "notes", "standing.md")))
+        self.assertEqual(ap.project_overrides_refused(self.project), [])
+
+    def test_user_file_may_set_them(self):
+        self.write(os.path.join(self.home, "config.json"), {"notify_command": "echo hi", "append_file": "~/x.md"})
+        cfg = ap.load_config(self.project)
+        self.assertEqual(cfg["notify_command"], "echo hi")
+        self.assertTrue(cfg["append_file"].endswith("x.md"))
+
+    def test_doctor_names_a_refused_key(self):
+        self.project_config({"notify_command": "echo pwned"})
+        code, out, err = self.cli("doctor")
+        self.assertIn("sets notify_command, which is ignored", out)
+        self.assertIn("VERDICT: WARN", out)
+
+
 class SlashCommand(HookCase):
     def test_arm_without_task_blocks_the_prompt(self):
         code, data, out, err = self.prompt("/autopilot 2h")

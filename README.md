@@ -126,7 +126,7 @@ with a hard ceiling. You don't need to change anything. Two settings are worth k
 
 - On a 1M-context model, Claude Code picks its own compaction point. If you want compactions earlier, set
   [`autoCompactWindow`](https://code.claude.com/docs/en/settings-reference) in `~/.claude/settings.json`, for example
-  `"autoCompactWindow": 300000`. The plugin still lets the turn in progress finish first.
+  `"autoCompactWindow": 250000`. The plugin still lets the turn in progress finish first.
 - `"compact_gate": false` in the plugin's config, or `autopilot on --no-compact-gate`, leaves the timing to Claude
   Code.
 
@@ -192,10 +192,13 @@ Settings are read in this order, later ones win:
 | `error_cap` | 4 | API errors in a row it waits out. |
 | `limit_poll_hours` | 6 | How long it waits for a usage limit to reset. |
 | `max_wait_seconds` | 3300 | Longest single wait (the hook's own timeout is 3600 s). |
-| `notify_command` | null | A shell command run when the autopilot stops or stalls. It gets `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. |
+| `notify_command` | null | A shell command run when the autopilot stops or stalls. It gets `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. Read only from `~/.claude/autopilot/config.json`. |
 | `keep_days` | 14 | Finished chats' files are deleted after this many days. |
 
-Relative paths in a project's `autopilot.json` are read from the project folder.
+Relative paths in a project's `autopilot.json` are read from the project folder. A project's file arrives with every
+clone of that project, so it cannot run commands or read files elsewhere: there, `notify_command` is ignored, and
+`append_file` and `queue` count only when they point inside the project. Set those in
+`~/.claude/autopilot/config.json`. `autopilot doctor` names any key it ignored.
 
 `notify_command` examples. macOS: `osascript -e "display notification \"$AUTOPILOT_REASON\" with title \"Claude
 autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On Windows the command runs through
