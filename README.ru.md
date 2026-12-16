@@ -234,6 +234,16 @@ autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. В W
   нет.
 - `/hooks` в Claude Code показывает шесть хуков плагина.
 
+## Обновление
+
+```bash
+claude plugin marketplace update claude-autopilot-hooks
+claude plugin update autopilot@claude-autopilot-hooks
+```
+
+Потом перезапустите Claude Code или выполните `/reload-plugins`: уже открытые чаты до этого работают на старой
+версии. Что изменилось, написано в [CHANGELOG.md](CHANGELOG.md).
+
 ## Удаление
 
 ```text

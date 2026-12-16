@@ -236,6 +236,16 @@ autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On W
   not installed.
 - `/hooks` in Claude Code shows the plugin's six hooks.
 
+## Update
+
+```bash
+claude plugin marketplace update claude-autopilot-hooks
+claude plugin update autopilot@claude-autopilot-hooks
+```
+
+Then restart Claude Code or run `/reload-plugins`: chats that are already open keep the old version until then.
+[CHANGELOG.md](CHANGELOG.md) lists what changed.
+
 ## Uninstall
 
 ```text
