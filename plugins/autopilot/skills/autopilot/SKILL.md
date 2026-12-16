@@ -60,12 +60,14 @@ Prompt: `prompts/next-task.md`
 
 With the autopilot on, the plugin sends the READY prompt when a turn ends. Mark the block `Status: TAKEN` while you
 work on it; when it is done, put the next prompt there as `READY`, or write `Status: NONE` when nothing is left, which
-ends the run.
+ends the run. A queue that comes with the project (its `NOW.md` or its `.claude/autopilot.json`) may name only prompt
+files inside the project; a prompt outside turns the autopilot off and says why.
 
 ## 4. Status, pause, off
 
 - `autopilot status` - this chat's deadline, continuations used, what it works on, why it stopped.
-- `autopilot pause` / `autopilot resume` - stop continuing for a while, then go on until the same deadline.
+- `autopilot pause` / `autopilot resume` - stop continuing for a while, then go on until the same deadline. The user
+  can also type "pause the autopilot".
 - `autopilot off` - turn it off in this chat. The user can also type `/autopilot off` or "stop the autopilot".
 - `autopilot list` - every chat on this machine that has it on.
 - `autopilot doctor` - checks Python, the state folder, time zones and compaction settings.

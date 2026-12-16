@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.0.2 - 2026-12-16
+
+Fixes from an external review of 1.0.1.
+
+- Security: a queue that comes with the project (its `NOW.md`, or a queue in its `.claude/autopilot.json`) may name
+  only prompt files inside the project. A prompt outside turns the autopilot off and says how to allow it (your own
+  config or `--queue`). Log files are created readable by you only (0600 on macOS and Linux).
+- Stop words: a question about the autopilot ("how do I stop the autopilot?"), a negation ("never stop the
+  autopilot", «не надо выключать автопилот») and text in quotes, code or `>` quotes no longer turn it off. A polite
+  request ("Can you turn off the autopilot?") still does. "pause the autopilot" / «приостанови автопилот» pauses it.
+  The resume-on-prompt check reads the whole message, so a long message that asks to stop it no longer turns it back
+  on.
+- Queue: a claim is taken under a lock, so two chats that end a turn at the same moment no longer both send the same
+  prompt.
+- Background work: `AUTOPILOT: DONE` / `BLOCKED`, the deadline and `max_turns` are now checked before the
+  background-work bail-out. Past the deadline with background work still running, it turns off without a wrap-up turn.
+- `AUTOPILOT: DONE` / `BLOCKED` inside a code block or a `>` quote no longer count.
+- Deadlines: `25:00`, `9:75` and a mistyped zone or offset (`11:00 UTC+25`, `11:00 +05:99`, `11am PT` without
+  tzdata) are errors instead of becoming part of the task. ISO offsets out of range are refused instead of crashing.
+  «полудня», «полуночи», «12 вечера» and «8 ночи» read correctly.
+- Usage limits: the reset time is also read from `last_assistant_message`, and from 24-hour forms such as
+  `resets 14:00 (Europe/Berlin)`. Impossible times are ignored. The wake-up message repeats the deadline and the rules.
+- Config: a value of the wrong type (`"false"`, `"7"`) is ignored and the default applies; `max_wait_seconds` is kept
+  between 60 and 3300, `keep_days` at 1 or more.
+- `append_file` written by PowerShell (UTF-16) or with bad bytes is read instead of being skipped.
+- A state file from an older version without `max_turns` no longer breaks the continuation.
+- README: how Claude Code's own usage-limit wait (`autoContinueAtUsageLimit`) and the autopilot's wait combine; safe
+  `notify_command` examples (the `AUTOPILOT_*` values are untrusted text); what counts as a stop request; prompts the
+  plugin cannot tell from yours; claude.ai and Cowork don't install plugins with `bin/`.
+
 ## 1.0.1 - 2026-12-15
 
 - Security: a project's `.claude/autopilot.json` can no longer set `notify_command`, and its `append_file` and `queue`

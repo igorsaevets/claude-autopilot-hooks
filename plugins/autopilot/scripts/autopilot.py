@@ -25,7 +25,7 @@ import tempfile
 import time
 import traceback
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 DEFAULTS = {
     "default_hours": 8,          # /autopilot with no deadline
@@ -51,24 +51,40 @@ DEFAULTS = {
     "keep_days": 14,             # finished chats' files are pruned after this many days
 }
 
-MARK_DONE = re.compile(r"(?mi)^[ \t>*_`#-]*AUTOPILOT:\s*DONE\b")
-MARK_BLOCKED = re.compile(r"(?mi)^[ \t>*_`#-]*AUTOPILOT:\s*BLOCKED\b[ \t:*_`-]*(.*)$")
+MARK_DONE = re.compile(r"(?mi)^[ \t*_`#-]*AUTOPILOT:\s*DONE\b")
+MARK_BLOCKED = re.compile(r"(?mi)^[ \t*_`#-]*AUTOPILOT:\s*BLOCKED\b[ \t:*_`-]*(.*)$")
 # The two-halves handoff format (plugin long-project-handoff): a final answer opens with a heading and carries a ▶ line.
 NEED_LABEL = re.compile(r"(?i)^[ \t*_#>-]*(?:Нужно от (?:тебя|вас)|Needed from you|Need from you)[ \t]*[:*_]*[ \t]*(.*)$")
 NOTHING = re.compile(r"(?i)^[\W_]*(?:(?:ничего|nothing)\b.*|(?:нет|none|no|n/?a)?[\W_]*)$")
-NO_NEXT = re.compile(r"(?i)▶\s*\**\s*(?:Следующий пром[пт]{1,2}|Next prompt)\s*\**\s*:\s*\**\s*(?:нет|none|no)\b")
-# "stop the autopilot", "выключи автопилот", "autopilot off" - at most one word between, never after a negation.
+NO_NEXT = re.compile(r"(?i)▶\s*\**\s*(?:Следующий пром[пт]{1,2}|Next prompt)\s*\**\s*:\s*\**\s*(?:нет|none|no)(?![\w-])")
+# "stop the autopilot", "выключи автопилот", "autopilot off" - at most one word between, never right after a negation.
+# stop_request() decides whether such words are a request (not a question, a quote or a negation further back).
 STOP_PHRASE = re.compile(
-    r"(?i)(?<!не\s)(?<!not\s)(?<!don't\s)(?<!dont\s)\b(?:выключ\w*|отключ\w*|останови\w*|стоп|хватит|turn\s+off|"
-    r"switch\s+off|stop|disable|pause)\s+(?:[\w'-]+\s+)?(?:автопилот\w*|auto-?pilot)\b|"
-    r"\b(?:автопилот\w*|auto-?pilot)\s*[:,-]?\s*(?:выкл\w*|откл\w*|off|стоп|stop)\b")
+    r"(?i)(?<!не\s)(?<!not\s)(?<!don't\s)(?<!dont\s)\b(?:(?P<pause>pause|приостанови\w*)|выключ\w*|отключ\w*|"
+    r"останови\w*|стоп|хватит|turn\s+off|switch\s+off|stop|disable)\s+(?:[\w'-]+\s+)?(?:автопилот\w*|auto-?pilot)\b|"
+    r"\b(?:автопилот\w*|auto-?pilot)\s*[:,-]?\s*(?:(?P<pause2>pause|пауза|приостанов\w*)|выкл\w*|откл\w*|off|стоп|"
+    r"stop)\b")
+_FILLER = {"ok", "okay", "so", "and", "but", "hey", "well", "then", "also", "но", "а", "и", "ну", "так", "ладно",
+           "хорошо", "окей", "слушай"}
+_ASKS = {"how", "what", "why", "when", "where", "which", "who", "whom", "whose", "whether", "if", "do", "does", "did",
+         "is", "are", "am", "was", "were", "should", "shall", "can", "could", "would", "will", "may", "might", "как",
+         "что", "чего", "почему", "зачем", "когда", "где", "какой", "какая", "какое", "какие", "кто", "сколько", "разве",
+         "если"}
+_WH = {"how", "what", "why", "when", "where", "whether", "if", "как", "что", "почему", "зачем", "когда", "если", "ли"}
+_PLEASE = {"please", "pls", "plz", "kindly", "пожалуйста", "можешь", "можете", "давай", "давайте"}
+_PLEASE2 = {("can", "you"), ("could", "you"), ("would", "you"), ("will", "you"), ("мог", "бы"), ("могла", "бы"),
+            ("могли", "бы"), ("будь", "добр"), ("будь", "добра"), ("будьте", "добры")}
+_NEG = {"not", "never", "don't", "dont", "doesn't", "doesnt", "didn't", "didnt", "shouldn't", "shouldnt", "won't",
+        "wont", "can't", "cant", "cannot", "mustn't", "mustnt", "isn't", "aren't", "without", "не", "нельзя", "никогда",
+        "незачем", "без"}
+_FORGET = {"forget", "hesitate", "забудь", "забудьте", "забывай", "забывайте"}
 MENTION = re.compile(r"(?i)автопилот|auto-?pilot")
 SLASH = re.compile(r"^\s*/(?:autopilot:)?autopilot(?=\s|$)(.*)$", re.IGNORECASE | re.DOTALL)
 LIMIT_TEXT = re.compile(r"hit\s+your\s+(?:[\w-]+\s+){0,2}limit|usage\s+limit|out\s+of\s+(?:usage\s+)?credits|"
                         r"limit\s+reached", re.IGNORECASE)
 RESET_RE = re.compile(r"resets\s+(?:on\s+)?(?:(?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+"
-                      r"(?P<day>\d{1,2}),?\s+(?:at\s+)?)?(?P<h>\d{1,2})(?::(?P<mi>\d{2}))?\s*(?P<ap>am|pm)\b"
-                      r"(?:\s*\((?P<tz>[A-Za-z_]+/[A-Za-z_]+)\))?", re.IGNORECASE)
+                      r"(?P<day>\d{1,2}),?\s+)?(?:at\s+)?(?P<h>\d{1,2})(?:(?::(?P<mi>\d{2}))?\s*(?P<ap>am|pm)\b|"
+                      r":(?P<mi24>\d{2})(?!\d))(?:\s*\((?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+){1,2})\))?", re.IGNORECASE)
 _MON = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
 FATAL_ERRORS = {"authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
                 "model_not_found", "invalid_request", "cloud_credential_error"}
@@ -121,9 +137,18 @@ def parse_iso(s, local_if_naive=False):
         return t.astimezone() if local_if_naive else t.replace(tzinfo=dt.timezone.utc)
     if tz.upper() == "Z":
         return t.replace(tzinfo=dt.timezone.utc)
+    off = _iso_offset(tz)
+    return t.replace(tzinfo=dt.timezone(off)) if off is not None else None
+
+
+def _iso_offset(tz):
+    """'+05:30' -> timedelta, or None when it cannot be a UTC offset (hours over 23, minutes over 59)."""
     digits = tz[1:].replace(":", "")
-    off = dt.timedelta(hours=int(digits[:2]), minutes=int(digits[2:4] or 0))
-    return t.replace(tzinfo=dt.timezone(off if tz[0] == "+" else -off))
+    hh, mm = int(digits[:2]), int(digits[2:4] or 0)
+    if hh > 23 or mm > 59:
+        return None
+    off = dt.timedelta(hours=hh, minutes=mm)
+    return off if tz[0] == "+" else -off
 
 
 def span(seconds):
@@ -201,8 +226,8 @@ def _split_tz(text):
     if m:
         mm = re.match(r"(?:utc|gmt)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.sub(r"\s+", "", m.group(1)), re.I)
         off = dt.timedelta(hours=int(mm.group(2)), minutes=int(mm.group(3) or 0))
-        if off > dt.timedelta(hours=14):
-            return text, None, "UTC offset out of range: %s" % m.group(1)
+        if off > dt.timedelta(hours=14) or int(mm.group(3) or 0) > 59:
+            return text[:m.start()].strip(), None, "UTC offset out of range: %s" % m.group(1)
         return text[:m.start()].strip(), dt.timezone(off if mm.group(1) == "+" else -off), None
     m = re.search(r"(?:^|\s)(?:по\s+|in\s+)?([A-Za-z]+/[A-Za-z_]+(?:/[A-Za-z_]+)?|[A-Za-zА-Яа-яЁё-]+)$", text)
     if m:
@@ -210,9 +235,7 @@ def _split_tz(text):
         name = word if "/" in word else _TZ_ALIASES.get(word.lower())
         if name:
             tz, err = _zone(name)
-            if err:
-                return text, None, err
-            return text[:m.start()].strip(), tz, None
+            return text[:m.start()].strip(), tz, err
     return text, None, None
 
 
@@ -250,9 +273,15 @@ def parse_when(text, now=None, forever_hours=24, max_days=30, allow_bare=True):
     t = parse_iso(raw, local_if_naive=True)
     if t:
         return _checked(t, now, "date", max_days)
+    m = _ISO.match(raw)
+    if m and m.group(8) and m.group(8).upper() != "Z" and _iso_offset(m.group(8)) is None:
+        return None, None, "UTC offset out of range: %s" % m.group(8)
     raw2, tz, err = _split_tz(raw)
     if err:
-        return None, None, err
+        # A broken zone after a time it would apply to («11:00 UTC+25») is the user's typo. After other
+        # words («3h review the PT») the text is simply not a deadline.
+        t2, _, _ = parse_when(raw2 + " +00:00", now, forever_hours, max_days)
+        return None, None, err if t2 else "could not read the deadline %r" % raw
     words = raw2.lower().replace("ё", "е").split()
     mode = None
     if words and words[0] in _PREP_CLOCK:
@@ -274,9 +303,9 @@ def parse_when(text, now=None, forever_hours=24, max_days=30, allow_bare=True):
         day = _DAY_WORDS[m.group(1)]
         body = (body[:m.start()] + " " + body[m.end():]).strip()
     body = re.sub(r"^(?:at|в|до|by|until|к)\s+", "", body)
-    if body in ("noon", "midday", "полдень"):
+    if body in ("noon", "midday", "полдень", "полудня"):
         h, mi = 12, 0
-    elif body in ("midnight", "полночь"):
+    elif body in ("midnight", "полночь", "полуночи"):
         h, mi = 0, 0
     else:
         mm = _CLOCK.match(body)
@@ -287,10 +316,12 @@ def parse_when(text, now=None, forever_hours=24, max_days=30, allow_bare=True):
         h, mi, suf = int(mm.group(1)), int(mm.group(2) or 0), (mm.group(3) or "").replace(".", "")
         if suf in ("am", "утра") and h == 12:
             h = 0
+        elif suf == "вечера" and h == 12:
+            h = 0                           # «12 вечера» is midnight
         elif suf in ("pm", "дня", "вечера") and h < 12:
             h += 12
         elif suf == "ночи":
-            h = 0 if h == 12 else (h + 12 if 9 <= h <= 11 else h)
+            h = 0 if h == 12 else (h + 12 if 8 <= h <= 11 else h)    # «8 ночи» 20:00, «2 ночи» 02:00
         if h > 23 or mi > 59:
             return None, None, "no such time of day: %r" % raw
     if tz is not None:
@@ -336,7 +367,9 @@ def split_when_task(words, cfg, now):
                                   allow_bare=(n == len(words)))
         if not err:
             return t, kind, " ".join(words[n:]), None
-        if "passed" in err or "days away" in err or "time zone" in err or "offset" in err:
+        if "time zone" in err or "offset" in err:
+            return None, None, "", err     # «11:00 UTC+25 fix»: the shorter «11:00» would drop the zone
+        if any(w in err for w in ("passed", "days away", "no such time")):
             first_err = first_err or err
     if first_err:
         return None, None, "", first_err
@@ -426,20 +459,38 @@ def project_overrides_refused(project_dir):
     return refused
 
 
+def _fits(k, v):
+    """A config value of the default's type: a quoted "false" or a 0 must not turn a switch on or off by accident."""
+    d = DEFAULTS[k]
+    if isinstance(d, bool):
+        return isinstance(v, bool)
+    if isinstance(d, (int, float)):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e9
+    if d is None or k == "queue":
+        return v is None or isinstance(v, str)
+    return isinstance(v, str)
+
+
 def load_config(project_dir=None):
     cfg = dict(DEFAULTS)
+    from_project = []
     for path, base, is_project in ((os.path.join(home(), "config.json"), home(), False),
                                    (project_config_path(project_dir), project_dir, True)):
         if not path or not os.path.isfile(path):
             continue
         for k, v in _read_json(path).items():
-            if k not in DEFAULTS or (is_project and k in USER_ONLY):
+            if k not in DEFAULTS or (is_project and k in USER_ONLY) or not _fits(k, v):
                 continue
             if k in PATH_KEYS and isinstance(v, str) and v not in ("auto", "") and base:
                 v = os.path.normpath(os.path.join(base, os.path.expanduser(v)))
                 if is_project and not _inside(v, base):
                     continue
             cfg[k] = v
+            if is_project:
+                from_project.append(k)
+    cfg["max_wait_seconds"] = min(3300, max(60, cfg["max_wait_seconds"]))
+    cfg["keep_days"] = max(1, cfg["keep_days"])
+    cfg["_project_keys"] = from_project
     return cfg
 
 
@@ -451,6 +502,13 @@ def _rotate(path, limit):
         pass
 
 
+def _append(path, text):
+    """Append to a file only its owner can read: logs quote the user's words and the stop reasons."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
 def log(sid, event, **kw):
     path = os.path.join(home(), "logs", _safe(sid) + ".jsonl")
     try:
@@ -458,8 +516,7 @@ def log(sid, event, **kw):
         _rotate(path, 512 * 1024)
         rec = {"ts": iso(utcnow()), "event": event}
         rec.update({k: v for k, v in kw.items() if v is not None})
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _append(path, json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -469,8 +526,7 @@ def log_error(where):
     try:
         os.makedirs(home(), exist_ok=True)
         _rotate(path, 256 * 1024)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("%s %s\n%s\n" % (iso(utcnow()), where, traceback.format_exc()))
+        _append(path, "%s %s\n%s\n" % (iso(utcnow()), where, traceback.format_exc()))
     except OSError:
         pass
 
@@ -500,6 +556,8 @@ def prune(keep_days):
     except OSError:
         claims = []
     for name in claims:
+        if not name.endswith(".json"):
+            continue                        # a claim's .lock folder is removed by the chat that made it
         t = parse_iso(_read_json(os.path.join(cdir, name)).get("at"))
         if t and t < cutoff:
             try:
@@ -602,15 +660,25 @@ def reset_at(text, now=None):
     if m.group("tz"):
         tz, _ = _zone(m.group("tz"))
     loc = now.astimezone(tz) if tz else now.astimezone()
-    h = int(m.group("h")) % 12 + (12 if m.group("ap").lower() == "pm" else 0)
+    if m.group("ap"):
+        h, mi = int(m.group("h")), int(m.group("mi") or 0)
+        if h > 12:
+            return None
+        h = h % 12 + (12 if m.group("ap").lower() == "pm" else 0)
+    else:
+        h, mi = int(m.group("h")), int(m.group("mi24"))
+    if h > 23 or mi > 59:
+        return None
     try:
         if m.group("mon"):
             cand = loc.replace(month=_MON[m.group("mon").lower()[:3]], day=int(m.group("day")), hour=h,
-                               minute=int(m.group("mi") or 0), second=0, microsecond=0)
+                               minute=mi, second=0, microsecond=0)
             if cand < loc - dt.timedelta(days=1):
-                cand = cand.replace(year=cand.year + 1)
+                cand = cand.replace(year=cand.year + 1)       # 'Jan 2' read on Dec 30
+                if cand - loc > dt.timedelta(days=40):
+                    return None                                # a date already past: unknown, not next year
         else:
-            cand = loc.replace(hour=h, minute=int(m.group("mi") or 0), second=0, microsecond=0)
+            cand = loc.replace(hour=h, minute=mi, second=0, microsecond=0)
             if cand <= loc:
                 cand += dt.timedelta(days=1)
     except ValueError:
@@ -635,7 +703,7 @@ def parse_next(path):
             break
         m = re.match(r"^[\s*_>-]*(?:Status|Статус)[\s*_]*:[\s*_]*(.*)$", l, re.I)
         if m and out["status"] is None:
-            out["status"] = m.group(1).strip()
+            out["status"] = m.group(1).strip()[:100]
             out["ready"] = bool(re.match(r"READY\b", out["status"], re.I))
             out["taken"] = bool(re.match(r"TAKEN\b", out["status"], re.I))
             continue
@@ -653,9 +721,61 @@ def parse_next(path):
 
 
 def tail_lines(msg, n=5):
-    """The last n non-empty lines: the DONE / BLOCKED markers count only at the end of a reply, never in a quote."""
-    lines = [l for l in (msg or "").splitlines() if l.strip()]
+    """The last n non-empty lines outside code fences and '>' quotes: the DONE / BLOCKED markers count only at the end
+    of a reply and in the model's own words, never in a template or a quotation."""
+    lines, fence = [], None
+    for l in (msg or "").splitlines():
+        s = l.strip()
+        if fence:
+            if s.startswith(fence):
+                fence = None
+            continue
+        if s.startswith("```") or s.startswith("~~~"):
+            fence = s[:3]
+        elif s and not s.startswith(">"):
+            lines.append(l)
     return "\n".join(lines[-n:])
+
+
+def _unquoted(text):
+    """The user's own words: code fences, `code`, quoted spans and '>' quote lines removed."""
+    t = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)", "\n", (text or "").replace("’", "'"))
+    t = re.sub(r"(?m)^[ \t]*>.*$", "", t)
+    return re.sub(r"`[^`\n]*`|\"[^\"\n]*\"|«[^»\n]*»|“[^”\n]*”|„[^“”\n]*[“”]", " ", t)
+
+
+def _words(text):
+    return re.findall(r"[\w'-]+", text.lower())
+
+
+def stop_request(text):
+    """'off' or 'pause' when the user's message asks to stop the autopilot, else None. A question about stopping it
+    ('how do I stop the autopilot?'), a negation ('never stop the autopilot', «не надо выключать автопилот») and
+    quoted or code text are not requests."""
+    for sent in re.finditer(r"[^.!?\n]+[.!?]*", _unquoted(text)):
+        chunk = sent.group(0)
+        body = chunk.rstrip(".!? \t")
+        words = _words(body)
+        lead = [w for w in words if w not in _FILLER][:2]
+        polite = bool(lead) and (lead[0] in _PLEASE or tuple(lead) in _PLEASE2)    # 'Can you stop ...?'
+        if not polite and lead and lead[0] in _ASKS:
+            continue                        # 'How do I stop ...', «Зачем выключать ...»
+        if "ли" in words or ("?" in chunk[len(body):] and not polite and not _PLEASE & set(words)):
+            continue                        # «нужно ли ...», 'stop the autopilot?'
+        for m in STOP_PHRASE.finditer(body):
+            before = _words(re.split(r"[,;:—–]", body[:m.start()])[-1])[-5:]
+            if _WH & set(before) or re.search(r"\bno (?:need|reason|point)\b", " ".join(before)):
+                continue
+            negated = False
+            for i, w in enumerate(before):
+                if w in _NEG and i + 1 < len(before) and before[i + 1] in _FORGET:
+                    continue                # 'don't forget to stop ...', «не забудь выключить ...»
+                if (w in _NEG or w in _FORGET) and not (i and before[i - 1] in _NEG):
+                    negated = True
+                    break
+            if not negated:
+                return "pause" if (m.group("pause") or m.group("pause2")) else "off"
+    return None
 
 
 def is_handoff(msg):
@@ -684,10 +804,15 @@ def append_text(cfg):
     if not path:
         return ""
     try:
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
+        with open(os.path.expanduser(path), "rb") as f:
+            data = f.read(1 << 20)
+    except (OSError, ValueError, TypeError):
         return ""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", "replace")          # PowerShell 5's `>` and Out-File write UTF-16
+    else:
+        text = data.decode("utf-8-sig", "replace")
+    text = text.replace("\r\n", "\n")
     m = re.search(r"```text\n(.*?)\n```", text, re.S)
     return (m.group(1) if m else text).strip()[:6000]
 
@@ -697,7 +822,7 @@ def is_on(st, now=None):
     if not st or st.get("status") != "on":
         return False
     until = parse_iso(st.get("until"))
-    return not until or (now or utcnow()) < until
+    return bool(until) and (now or utcnow()) < until
 
 
 def project_dir_of(inp, st=None):
@@ -727,6 +852,7 @@ def arm(sid, cfg, until, kind, goal="", queue=None, max_turns=None, compact_gate
     keep = {k: st[k] for k in ("context_window", "model", "transcript_path") if k in st}
     st = {"session_id": sid, "status": "on", "armed_at": iso(now), "until": iso(until), "until_kind": kind,
           "goal": (goal or "").strip()[:500] or None, "queue": queue if queue is not None else cfg.get("queue"),
+          "queue_trusted": queue is not None or "queue" not in (cfg.get("_project_keys") or ()),
           "queue_path": None, "queue_resolved": False, "max_turns": int(max_turns or cfg["max_turns"]), "turns": 0,
           "no_progress": 0, "errors_in_row": 0, "wrapup_sent": False, "boundary_at": iso(now), "dispatched": [],
           "source": source, "project_dir": project_dir, "compact_gate": compact_gate, "defers": 0}
@@ -763,27 +889,59 @@ def resolve_queue(st, transcript_path=None):
         if nxt["ready"] or nxt["taken"]:
             st["queue_path"] = cand
             st["queue_resolved"] = True
+            st["queue_trusted"] = cand != cands[0] or not st.get("project_dir")    # the project's own NOW.md is not
             break
     return st.get("queue_path")
 
 
-def claim(prompt_path, sid):
-    """One chat per queued prompt: (True, None) or (False, the other chat's id)."""
+def prompt_allowed(st, prompt):
+    """A queue that comes with the project (its NOW.md, or a path in its .claude/autopilot.json) may name prompts only
+    inside the project: a cloned repository must not point the model at files elsewhere on this machine."""
+    if st.get("queue_trusted", True):
+        return True
+    return bool(st.get("project_dir")) and _inside(prompt, st["project_dir"])
+
+
+def claim_path(prompt_path):
     key = hashlib.sha1(os.path.normcase(os.path.abspath(prompt_path)).encode("utf-8")).hexdigest()[:20]
-    path = os.path.join(home(), "claims", key + ".json")
+    return os.path.join(home(), "claims", key + ".json")
+
+
+def claim(prompt_path, sid, wait=5.0):
+    """One chat per queued prompt: (True, None) or (False, the other chat's id, or None when the claim could not be
+    read). A lock folder makes the read-then-write one step between chats; a lock older than 30 s is a crashed
+    writer's and is taken over."""
+    path = claim_path(prompt_path)
+    lock = path + ".lock"
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    rec = {"session_id": sid, "prompt": prompt_path, "at": iso(utcnow())}
+    give_up = time.monotonic() + wait
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.stat(lock).st_mtime > 30:
+                    os.rmdir(lock)
+                    continue
+            except OSError:
+                pass
+        except OSError:
+            pass
+        if time.monotonic() >= give_up:
+            return False, None
+        time.sleep(0.05)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(rec, f)
-        return True, None
-    except FileExistsError:
         other = _read_json(path).get("session_id")
         if other and other != sid and is_on(load_state(other)):
             return False, other
-        _write_json(path, rec)
+        _write_json(path, {"session_id": sid, "prompt": prompt_path, "at": iso(utcnow())})
         return True, None
+    finally:
+        try:
+            os.rmdir(lock)
+        except OSError:
+            pass
 
 
 def run_notify(cfg, st, status, reason):
@@ -841,7 +999,10 @@ def next_step(st):
     if q:
         nxt = parse_next(q)
         if nxt["ready"] or nxt["taken"]:
-            return "the queue %s - NEXT is %s: `%s`" % (q, nxt["status"], nxt["prompt"])
+            p = nxt["prompt"]
+            if p and not prompt_allowed(st, p):
+                p = "(a file outside the project - refused)"
+            return "the queue %s - NEXT is %s: `%s`" % (q, nxt["status"], p)
         return "the queue %s (NEXT: %s)" % (q, nxt["status"] or "none")
     if st.get("goal"):
         return "the task: %s" % st["goal"]
@@ -854,7 +1015,8 @@ def continuation(st, cfg, kind, now, prompt=None):
     if cfg.get("continue_prefix"):
         parts.append(str(cfg["continue_prefix"]).strip())
     parts.append("AUTOPILOT (plugin `autopilot`, Stop hook): the user is away; this chat keeps working on its own until "
-                 "%s. Continuation %d of at most %d." % (local_label(until, now), st["turns"], st["max_turns"]))
+                 "%s. Continuation %d of at most %d." % (local_label(until, now), int(st.get("turns", 0)),
+                                                         int(st.get("max_turns") or cfg["max_turns"])))
     if kind == "next":
         parts.append("The queue's NEXT is READY: `%s`. Read that prompt WHOLE and do it. Mark NEXT as TAKEN while you "
                      "work; when it is done, write the next prompt into NEXT as READY, or `Status: NONE` when nothing is "
@@ -918,12 +1080,9 @@ def hook_stop(inp):
     now = utcnow()
     note_model(st, inp)
     st.pop("stalled_at", None)
-    if inp.get("background_tasks") or inp.get("session_crons"):
-        save_state(st)
-        log(sid, "stop-allow", why="background work or a scheduled wakeup will resume the chat")
-        return 0
     st["errors_in_row"] = 0
     st.pop("limit_since", None)
+    background = bool(inp.get("background_tasks") or inp.get("session_crons"))
     msg = inp.get("last_assistant_message") or ""
     end = tail_lines(msg)
     if MARK_DONE.search(end):
@@ -939,12 +1098,19 @@ def hook_stop(inp):
             return finish(st, cfg, "done", "the final answer says there is no next prompt")
     until = parse_iso(st.get("until"))
     if until and now >= until:
+        if background:
+            return finish(st, cfg, "off", "deadline reached (%s); background work or a scheduled task was still "
+                                          "running, so no wrap-up turn" % local_label(until, now))
         if cfg["wrapup"] and not st.get("wrapup_sent"):
             st["wrapup_sent"] = True
             return _continue(st, cfg, "wrapup", now)
         return finish(st, cfg, "off", "deadline reached (%s)" % local_label(until, now))
     if int(st.get("turns", 0)) >= int(st.get("max_turns") or cfg["max_turns"]):
-        return finish(st, cfg, "off", "all %s continuations used" % st.get("max_turns"))
+        return finish(st, cfg, "off", "all %s continuations used" % (st.get("max_turns") or cfg["max_turns"]))
+    if background:
+        save_state(st)
+        log(sid, "stop-allow", why="background work or a scheduled wakeup will resume the chat")
+        return 0
     since = parse_iso(st.get("last_continue_at"))
     user_at = parse_iso(st.get("last_user_at"))
     if since and not (user_at and user_at > since):
@@ -956,6 +1122,11 @@ def hook_stop(inp):
     queue = resolve_queue(st, inp.get("transcript_path"))
     if queue:
         nxt = parse_next(queue)
+        if (nxt["ready"] or nxt["taken"]) and nxt["prompt"] and not prompt_allowed(st, nxt["prompt"]):
+            return finish(st, cfg, "off", "the queue %s names a prompt outside the project: %s. A queue that comes with "
+                                          "the project may name only files inside it; to allow this one, set \"queue\" "
+                                          "to it in your own %s or arm with `autopilot on --queue`"
+                          % (queue, nxt["prompt"], os.path.join(home(), "config.json")))
         if nxt["ready"]:
             p = nxt["prompt"]
             if not p:
@@ -967,8 +1138,8 @@ def hook_stop(inp):
                                               "(mark it TAKEN while working, write the next one when done)" % p)
             ok, other = claim(p, sid)
             if not ok:
-                return finish(st, cfg, "off", "the queue's NEXT prompt is already being worked on in chat %s"
-                              % str(other)[:8])
+                return finish(st, cfg, "off", "the queue's NEXT prompt is already being worked on in %s"
+                              % ("chat " + str(other)[:8] if other else "another chat (its claim was being written)"))
             st["dispatched"] = (st.get("dispatched") or [])[-199:] + [p]
             return _continue(st, cfg, "next", now, prompt=p)
         if not nxt["taken"]:
@@ -1084,7 +1255,8 @@ def hook_stopfailure(inp, sleep=time.sleep):
         return 0
     if err in FATAL_ERRORS:
         return finish(st, cfg, "off", "API error %s needs the user" % err, quiet=True)
-    text = " ".join(str(inp.get(k) or "") for k in ("error_details", "error_message", "message")).strip()
+    text = " ".join(str(inp.get(k) or "") for k in ("error_details", "error_message", "message",
+                                                    "last_assistant_message")).strip()
     tp = inp.get("transcript_path")
     if not LIMIT_TEXT.search(text):
         text = last_api_error_text(tp) or text
@@ -1113,8 +1285,8 @@ def hook_stopfailure(inp, sleep=time.sleep):
         sleep(wait)
         if not _still_wanted(sid, now, tp):
             return 0
-        sys.stderr.write("AUTOPILOT: the last turn hit a usage limit (%s); waited %d s. The user is away: continue the "
-                         "interrupted work from where it stopped.\n" % (text[:160], wait))
+        sys.stderr.write("AUTOPILOT: the last turn hit a usage limit (%s); waited %d s. %s\n"
+                         % (text[:160], wait, _rewake_tail(st)))
         log(sid, "rewake", limit=True)
         return 2
     n = int(st.get("errors_in_row", 0)) + 1
@@ -1128,10 +1300,16 @@ def hook_stopfailure(inp, sleep=time.sleep):
     sleep(wait)
     if not _still_wanted(sid, now, tp):
         return 0
-    sys.stderr.write("AUTOPILOT: the last turn ended on an API error (%s); waited %d s (attempt %d of %d). The user is "
-                     "away: continue the interrupted work from where it stopped.\n" % (err, wait, n, cfg["error_cap"]))
+    sys.stderr.write("AUTOPILOT: the last turn ended on an API error (%s); waited %d s (attempt %d of %d). %s\n"
+                     % (err, wait, n, cfg["error_cap"], _rewake_tail(st)))
     log(sid, "rewake", error=err, n=n)
     return 2
+
+
+def _rewake_tail(st):
+    """What a woken chat is told: the work survives a compaction that happened during the wait only if it is named."""
+    return ("The user is away until %s: continue %s from where it stopped. %s"
+            % (local_label(parse_iso(st.get("until"))), next_step(st), RULES))
 
 
 def _still_wanted(sid, failed_at, transcript_path):
@@ -1172,17 +1350,20 @@ def hook_prompt(inp):
             save_state(st)
             return context("UserPromptSubmit", "AUTOPILOT has reached its deadline and is now OFF in this chat. "
                                                "Answer this message normally.")
-        if STOP_PHRASE.search(head):
-            finish(st, cfg, "off", "the user's message: %s" % " ".join(p.split())[:80], quiet=True, notify=False)
+        req = stop_request(head)
+        if req:
+            word = "PAUSED" if req == "pause" else "OFF"
+            finish(st, cfg, "paused" if req == "pause" else "off", "the user's message: %s" % " ".join(p.split())[:80],
+                   quiet=True, notify=False)
             st["off_notified"] = True
             save_state(st)
-            return context("UserPromptSubmit", "AUTOPILOT is now OFF in this chat (the user's words). Answer this "
-                                               "message; nothing will continue the chat by itself.",
-                           systemMessage="Autopilot OFF in this chat (your message). /autopilot resume turns it back "
-                                         "on until the same deadline.")
+            return context("UserPromptSubmit", "AUTOPILOT is now %s in this chat (the user's words). Answer this "
+                                               "message; nothing will continue the chat by itself." % word,
+                           systemMessage="Autopilot %s in this chat (your message). /autopilot resume turns it back "
+                                         "on until the same deadline." % word)
         save_state(st)
         return 0
-    if st.get("resume_on_prompt") and not STOP_PHRASE.search(head):
+    if st.get("resume_on_prompt") and not stop_request(p):
         until = parse_iso(st.get("until"))
         if until and now < until:
             st.update({"status": "on", "resume_on_prompt": False, "errors_in_row": 0, "last_user_at": iso(now),

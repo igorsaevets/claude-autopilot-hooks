@@ -67,8 +67,10 @@ lists what to fix.
 
 **Requirements**
 
-- Claude Code with plugin support; tested on Claude Code 2.1.335 (December 2026). The usage-limit and error waiting
-  needs the `StopFailure` hook, which works in interactive sessions.
+- Claude Code with plugin support; tested on Claude Code 2.1.335 (December 2026). From 2.1.345 Claude Code tells the
+  plugin the model's real context window; before that it assumes 200K. The usage-limit and error waiting needs the
+  `StopFailure` hook, which works in interactive sessions. Claude Code only: claude.ai and Cowork don't install a
+  plugin that has a `bin/` folder.
 - Python 3.9 or newer on `PATH` as `python3`, `python` or `py -3`. No packages are installed. To use a specific
   interpreter, set `AUTOPILOT_PYTHON=/path/to/python`.
 - Windows: Git for Windows, which Claude Code uses to run hooks. Named time zones such as `PT` also need
@@ -83,8 +85,8 @@ lists what to fix.
 | `/autopilot tomorrow 9am -- refactor the parser` | `--` separates the deadline from the task. |
 | `/autopilot forever` | Runs until stopped, capped at 24 hours (`forever_hours`). |
 | `/autopilot status` | Deadline, continuations used, what it works on, why it stopped. |
-| `/autopilot pause` / `resume` | Stops continuing for a while, then goes on until the same deadline. |
-| `/autopilot off` | Turns it off in this chat. "stop the autopilot" in a normal message does the same. |
+| `/autopilot pause` / `resume` | Stops continuing for a while, then goes on until the same deadline. "pause the autopilot" in a message pauses it too. |
+| `/autopilot off` | Turns it off in this chat. A message that asks for it, such as "stop the autopilot", does the same. |
 | `/autopilot help` | Shows the usage. It never arms anything. |
 
 Deadlines it understands: `11:00`, `23:30`, `11am`, `11 pm`, `noon`, `tomorrow 9am`, `3h`, `90m`, `2h30m`, `for 2
@@ -92,6 +94,7 @@ hours`, `in 45 minutes`, a full ISO time such as `2026-12-16T11:00-08:00`, a tim
 `09:00 +03:00`) or a zone (`11am PT`, `11:00 Europe/Berlin`). Russian works too: «до 11 утра», «до 2 дня», «на 2
 часа», «через 30 минут», «завтра в 9», «пока не остановлю». A number on its own is a clock time: `/autopilot 11` means
 until 11:00. Followed by a task, a bare number is read as part of the task, so write `until 11` or `11:00` there. A
+time that cannot exist (`25:00`) or a mistyped zone or offset (`11:00 UTC+25`) is an error, not part of the task. A
 time that has already passed today means tomorrow. Deadlines more than 30 days out are refused. The task itself can be
 in any language.
 
@@ -110,35 +113,41 @@ autopilot off
   summarise it. Then it turns itself off. Turn this off with `"wrapup": false`.
 - **The model says it is done or stuck.** A reply that ends with the line `AUTOPILOT: DONE` finishes the run. A reply
   that ends with `AUTOPILOT: BLOCKED <what is needed>` stops it until you come back. The markers count only in the last
-  lines of a reply, so a quoted marker does not stop it.
+  lines of a reply and outside code blocks and `>` quotes, so a quoted marker does not stop it.
 - **No progress.** Three continued turns in a row without one successful tool call (`no_progress_cap`).
 - **Budget.** 200 continuations per arming (`max_turns`).
 - **The queue is empty**, in queue mode (below).
 - **Errors.** It turns off when an error needs you: authentication, billing, a model that isn't available. Other API
   errors are retried with a growing pause, up to 4 in a row (`error_cap`). A usage limit is waited out until it
-  resets, for up to 6 hours (`limit_poll_hours`). When it gave up because of errors, your next message turns it back on.
-- **You.** `/autopilot off`, `autopilot off`, or a message such as "stop the autopilot" or «выключи автопилот».
+  resets, for up to 6 hours (`limit_poll_hours`). When it gave up because of errors, your next message turns it back on,
+  unless that message asks to stop it.
+- **You.** `/autopilot off`, `autopilot off`, or a message that asks for it: "stop the autopilot", "Can you turn off
+  the autopilot?", «выключи автопилот». "pause the autopilot" or «приостанови автопилот» pauses it. A question about
+  it ("how do I stop the autopilot?"), a negation ("never stop the autopilot", «не надо выключать автопилот») and text
+  in quotes, `code` or `>` quotes don't count. The first 300 characters of a message are checked.
 
 When you type a message while the autopilot is on, Claude answers it and the autopilot carries on afterwards. A turn
-that ends while a background job runs (`run_in_background`, Monitor) is left alone; the job's notification wakes the
-chat.
+that ends while a background job runs (`run_in_background`, Monitor) is not continued; the job's notification wakes
+the chat. The markers, the deadline and the continuation budget still count at such a turn end; past the deadline
+the run turns off without a wrap-up turn.
 
 ## How it works
 
-Six hooks, all no-ops in a chat where the autopilot was never turned on:
+Six hooks. In a chat where the autopilot was never turned on they do nothing, except one: a message that mentions the
+autopilot gets a one-line note to the model that it is off there.
 
 | Hook | What it does while the autopilot is on |
 |---|---|
 | `Stop` | Decides whether the turn may end. If not, it sends the continuation: deadline, time left, the task or the queued prompt, and the rules ("don't ask questions, decide; end with AUTOPILOT: DONE"). |
-| `PreCompact` | Lets auto-compaction run at a turn boundary, and postpones it while a turn is in progress, but never past `ceiling_tokens` (460K) or 80% of the model's window. Recovery compaction after an error always runs, and so does compaction after 50 idle minutes. It also tells the summary to keep the autopilot's state. |
+| `PreCompact` | Lets auto-compaction run at a turn boundary, and postpones it while a turn is in progress, but never past `ceiling_tokens` (460K) or 80% of the model's window. Recovery compaction after an error runs at once (see [Limits](#limits)), and so does compaction after 50 idle minutes. It also tells the summary to keep the autopilot's state. |
 | `SessionStart` | After a compaction or `--resume`, reminds the model that the autopilot is on and what it works on. If it is off, it says so, so a summary that still says "on" is not mistaken for the truth. |
 | `StopFailure` | Waits out a failed turn (API error or usage limit), then wakes the chat to continue. |
-| `UserPromptSubmit` | Handles `/autopilot ...` without spending model tokens, and notices "stop the autopilot" in your messages. |
+| `UserPromptSubmit` | Handles `/autopilot ...` without spending model tokens, and notices a request such as "stop the autopilot" or "pause the autopilot" in your messages. |
 | `Notification` | Marks the run as stalled when Claude is waiting on a permission prompt, and runs your `notify_command`. |
 
 State lives in `~/.claude/autopilot/` (or `$CLAUDE_CONFIG_DIR/autopilot/`, or `$AUTOPILOT_HOME`): one JSON file per
-chat under `sessions/`, one log per chat under `logs/`. Finished chats are pruned after 14 days. Nothing is sent over
-the network.
+chat under `sessions/`, one log per chat under `logs/`. Finished chats are pruned after 14 days. The plugin sends
+nothing over the network; a `notify_command` you set, such as a webhook, sends what you write in it.
 
 ## Compaction
 
@@ -147,7 +156,9 @@ with a hard ceiling. You don't need to change anything. Two settings are worth k
 
 - On a 1M-context model, Claude Code picks its own compaction point. If you want compactions earlier, set
   [`autoCompactWindow`](https://code.claude.com/docs/en/settings-reference) in `~/.claude/settings.json`, for example
-  `"autoCompactWindow": 250000`. The plugin still lets the turn in progress finish first.
+  `"autoCompactWindow": 250000`. The plugin still lets the turn in progress finish first. Its ceiling there is
+  460K (`ceiling_tokens`), so a compaction postponed through a long turn can come well after Claude Code's own point
+  (about 367K by default); lower `ceiling_tokens` if that matters to you.
 - `"compact_gate": false` in the plugin's config, or `autopilot on --no-compact-gate`, leaves the timing to Claude
   Code.
 
@@ -168,11 +179,17 @@ Status: READY
 Prompt: `prompts/next-task.md`
 ```
 
-When a turn ends and `NEXT` is `READY`, it sends that prompt and records it, so one prompt is never sent twice and
-never to two chats at once. The model marks the block `TAKEN` while it works, writes the next prompt as `READY` when
-it is done, and writes `Status: NONE` when nothing is left, which ends the run. Use another file with
-`autopilot on --queue path/to/QUEUE.md`, or `"queue": "path"` in the config. The format matches the
+When a turn ends and `NEXT` is `READY`, it sends that prompt and records it: this chat does not start the same prompt
+twice, and while one chat works on a prompt, another chat does not take it. A chat's claim lapses when its autopilot
+turns off, so a prompt left `READY` can be sent again later. The model marks the block `TAKEN` while it works, writes
+the next prompt as `READY` when it is done, and writes `Status: NONE` when nothing is left, which ends the run. Use
+another file with `autopilot on --queue path/to/QUEUE.md`, or `"queue": "path"` in the config. The format matches the
 [long-project-handoff](https://github.com/igorsaevets/long-project-handoff) plugin.
+
+A queue that comes with the project (its `NOW.md`, or a queue named in its `.claude/autopilot.json`) may name only
+prompt files inside the project: a cloned repository must not point the model at files elsewhere on your machine. A
+prompt outside turns the autopilot off and says why. The `NOW.md` in the chat's memory folder, a queue in your own
+config and `--queue` may name any file.
 
 ## Configuration
 
@@ -216,14 +233,23 @@ Settings are read in this order, later ones win:
 | `notify_command` | null | A shell command run when the autopilot stops or stalls. It gets `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. Read only from `~/.claude/autopilot/config.json`. |
 | `keep_days` | 14 | Finished chats' files are deleted after this many days. |
 
+A value of the wrong type, such as `"false"` or `"7"` in quotes, is ignored and the default applies.
+`max_wait_seconds` is kept between 60 and 3300, `keep_days` at 1 or more.
+
 Relative paths in a project's `autopilot.json` are read from the project folder. A project's file arrives with every
 clone of that project, so it cannot run commands or read files elsewhere: there, `notify_command` is ignored, and
 `append_file` and `queue` count only when they point inside the project. Set those in
-`~/.claude/autopilot/config.json`. `autopilot doctor` names any key it ignored.
+`~/.claude/autopilot/config.json`. `autopilot doctor` names any key it ignored. This rule covers the plugin's own file;
+a project's `.claude/settings.json` can define hooks of its own, which Claude Code runs only after you trust the
+project.
 
-`notify_command` examples. macOS: `osascript -e "display notification \"$AUTOPILOT_REASON\" with title \"Claude
-autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On Windows the command runs through
-`cmd.exe`, for example a PowerShell one-liner or `curl` to a chat webhook.
+`notify_command` examples. The `AUTOPILOT_*` values are text from the chat (a `BLOCKED` reason is the model's own
+words), so pass them as data, never inside code. macOS: `osascript -e 'on run argv' -e 'display notification (item 1
+of argv) with title "Claude autopilot"' -e 'end run' "$AUTOPILOT_REASON"`. Linux: `notify-send "Claude autopilot"
+"$AUTOPILOT_REASON"`. On Windows the command runs through `cmd.exe`, which would run an `&` inside
+`%AUTOPILOT_REASON%` as a second command, so let PowerShell read the variable: `powershell -NoProfile -WindowStyle
+Hidden -Command "Add-Type -AssemblyName PresentationFramework;
+[System.Windows.MessageBox]::Show($env:AUTOPILOT_REASON, 'Claude autopilot')"`.
 
 ## Autopilot vs /goal, /loop, Ralph Wiggum and built-in auto-continue
 
@@ -245,7 +271,10 @@ autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On W
   `autoContinueAtUsageLimit`, on by default; it stops after three automatic continuations without a prompt from you).
   It picks up a task that a limit cut off, not a reply that simply ended. Claude Code's own retries cover short network
   errors inside a request. The autopilot continues after every reply until your deadline, and after a failed turn it
-  waits and wakes the chat itself.
+  waits and wakes the chat itself. When both wait for the same limit, Claude Code's continuation reaches the plugin
+  like a message from you, and the autopilot's own wake-up then stands down. Where Claude Code doesn't wait
+  (`claude -p`, API keys, the setting off, a reset more than 24 hours away, after its three continuations), the
+  autopilot's wait is the only one.
 
 ## FAQ
 
@@ -273,7 +302,8 @@ Claude Code 2.1.234 and later can wait for a claude.ai usage limit to reset and 
 own (on by default). The autopilot has its own wait as well: it reads the reset time from the error message when it
 has one, waits, and then wakes the chat to go on. It waits up to 6 hours (`limit_poll_hours`) and never past your
 deadline. A limit that resets later turns the autopilot off, and your next message turns it back on. Waiting needs an
-interactive session.
+interactive session. With both on, Claude Code's continuation counts as your message and the autopilot does not wake
+the chat a second time; see [Limits](#limits).
 
 ### Can each chat have its own deadline?
 
@@ -312,8 +342,17 @@ hard stops are the deadline, 200 continuations per arming, three turns without p
 - A permission prompt stalls the run (see Permissions).
 - Deadlines are read in English and Russian only. A task can be in any language, but a deadline such as «到早上7点»
   is not recognised: the whole line becomes the task and the default deadline (`default_hours`, 8 h) applies.
-- Claude Code's built-in wait for a usage limit and the autopilot's own wait react to the same limit. How the two
-  combine has not been tested yet.
+- Claude Code's built-in wait for a usage limit and the autopilot's own wait react to the same limit. Claude Code's
+  continuation reaches the plugin as a message, so the autopilot's wake-up then stands down; this is covered by tests,
+  not yet tried on a real limit. With a reset more than about an hour away, the autopilot also wakes the chat every 55
+  minutes before it, and each of those wakes hits the limit again.
+- The plugin cannot tell your messages from other prompts that reach the chat: a scheduled task or `/loop` firing, a
+  background sub-agent's report, a message from another session, Claude Code's own continuation after a usage limit.
+  Each counts as a message from you: after an error stop it turns the autopilot back on, and one that asks to stop
+  the autopilot stops it.
+- Claude Code does not say whether a compaction is a recovery from a context-limit error. The plugin recognises one by
+  the error in the transcript; if the error is not written there yet, the gate can postpone the recovery, that request
+  fails, and the autopilot waits it out like any other API error.
 
 ## Troubleshooting
 
