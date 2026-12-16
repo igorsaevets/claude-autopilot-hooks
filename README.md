@@ -140,7 +140,11 @@ the run turns off without a wrap-up turn.
 ## How it works
 
 Six hooks. In a chat where the autopilot was never turned on they do nothing, except one: a message that mentions the
-autopilot gets a one-line note to the model that it is off there.
+autopilot gets a one-line note to the model that it is off there. In a chat where a run has ended (done, blocked, off,
+paused), a message that mentions it tells the model how to turn it on again: the exact command for that chat, and
+`resume` while the old deadline is still ahead. The hook never turns it on by itself and says nothing to a stop or a
+pause; in a chat that keeps talking about the autopilot, the note comes back after 30 minutes, or sooner when the
+message asks for a run ("again", "until 7", «снова», «до утра»).
 
 | Hook | What it does while the autopilot is on |
 |---|---|

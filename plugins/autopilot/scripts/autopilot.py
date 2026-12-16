@@ -25,7 +25,7 @@ import tempfile
 import time
 import traceback
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 DEFAULTS = {
     "default_hours": 8,          # /autopilot with no deadline
@@ -110,6 +110,16 @@ _PLAIN_FILLER = _FILLER | _PLEASE | {
     "все", "уже", "сейчас", "теперь", "тогда", "на", "сегодня", "этом", "это", "пока", "больше", "совсем", "вообще",
     "же", "работать", "работу", "спасибо", "ты", "вы", "срочно", "немедленно", "прямо", "сразу", "плиз"}
 MENTION = re.compile(r"(?i)автопилот|auto-?pilot")
+# 1.0.4: words that ask for a run, in a chat whose run has ended. They only decide whether the re-arm hint repeats in
+# a chat that keeps talking about the autopilot; the hint is advice to the model and changes no state, so a false
+# match costs one line of context and the list is generous.
+REARM_CUE = re.compile(r"(?i)\b(?:start|restart|enable|re-?enable|re-?arm|arm|resume|again|back|continue|keep|until|"
+                       r"till|overnight|tonight)\b|\b(?:turn|switch|put|flip|set|get)\s+(?:\S+\s+){0,3}?on\b|"
+                       r"\bauto-?pilot\s+on\b|\bon\s+(?:again|until|till|for|tonight|overnight)\b|\bfor\s+\d|"
+                       r"включ|\bвкл\b|запуст|снова|опять|ещ[её]\s+раз|заново|обратно|возобнов|продолж|"
+                       r"\bверн(?:и|ите|уть)\b|\bдо\s+(?:\d|утра|вечера|обеда|ночи|завтра|полуночи)|\bна\s+\d|"
+                       r"\bна\s+(?:всю\s+)?ночь|ночью|без\s+меня|пока\s+не")
+REARM_QUIET_MIN = 30
 SLASH = re.compile(r"^\s*/(?:autopilot:)?autopilot(?=\s|$)(.*)$", re.IGNORECASE | re.DOTALL)
 LIMIT_TEXT = re.compile(r"hit\s+your\s+(?:[\w-]+\s+){0,2}limit|usage\s+limit|out\s+of\s+(?:usage\s+)?credits|"
                         r"limit\s+reached", re.IGNORECASE)
@@ -1025,6 +1035,7 @@ def finish(st, cfg, status, reason, resume=False, quiet=False, notify=True):
     st["resume_on_prompt"] = bool(resume)
     st["off_notified"] = False
     st.pop("limit_since", None)
+    st.pop("rearm_hint_at", None)
     save_state(st)
     log(st.get("session_id"), status, reason=reason, resume_on_prompt=bool(resume) or None)
     if notify and status != "paused":
@@ -1382,14 +1393,48 @@ def _still_wanted(sid, failed_at, transcript_path):
     return not (last and last > failed_at)   # something else (e.g. auto-continue) already resumed the chat
 
 
+def _cli(st):
+    """The plugin's own wrapper the way the model must type it in the Bash tool (quoted, forward slashes), and the
+    `--session` argument for this chat when its id is safe to paste."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "autopilot")
+    sid = str(st.get("session_id") or "")
+    return 'sh "%s"' % path.replace("\\", "/"), (" --session " + sid if re.fullmatch(r"[\w-]+", sid) else "")
+
+
+def rearm_due(p, st, now):
+    """Whether a message in a chat whose run has ended gets the re-arm hint (1.0.4): it names the autopilot in the
+    user's own words and is no stop or pause; in a chat that keeps talking about the autopilot the hint comes back
+    after REARM_QUIET_MIN minutes, or at once when the message has words that ask for a run."""
+    own = _unquoted(p)[:300]
+    if not MENTION.search(own) or stop_request(p, window=300):
+        return False
+    last = parse_iso(st.get("rearm_hint_at"))
+    return not last or (now - last).total_seconds() >= REARM_QUIET_MIN * 60 or bool(REARM_CUE.search(own))
+
+
+def rearm_note(st, now):
+    """Told to the model with such a message. Plain words turn the autopilot on again only through the model - the
+    hook never arms it (a deadline in the words is the model's to read) - and with many skills installed Claude Code
+    drops the descriptions of the skills used least from its listing, so the exact commands come with the note."""
+    base, sess = _cli(st)
+    status = str(st.get("status") or "off")
+    until = parse_iso(st.get("until"))
+    on = '`%s on --until "<deadline>" --goal "<task>"%s`' % (base, sess)
+    text = ("The user's message mentions the autopilot, which is %s in this chat. If it asks you to turn the autopilot "
+            "on again" % status.upper())
+    if status != "done" and until and now < until:
+        text += (": run `%s resume%s` in the Bash tool to go on until the same deadline, %s; for a new deadline or "
+                 "task, use the `autopilot` skill or run %s." % (base, sess, local_label(until, now), on))
+    else:
+        text += ", use the `autopilot` skill or run %s in the Bash tool." % on
+    return text + " A question or a remark about the autopilot is not such a request."
+
+
 def on_note(st, now):
     """Told to the model with each message the user types while the autopilot runs (1.0.3). The prompt hook ends the
     run on plain stop words; any other wording is the model's call, so it gets the exact command."""
-    sid = str(st.get("session_id") or "")
-    cmd = 'sh "%s" off' % os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin",
-                                       "autopilot").replace("\\", "/")
-    if re.fullmatch(r"[\w-]+", sid):
-        cmd += " --session " + sid
+    base, sess = _cli(st)
+    cmd = base + " off" + sess
     return ("AUTOPILOT is ON in this chat until %s: after you answer, the chat continues on its own. If this message "
             "asks to stop or end that unattended run (in any words or language), first run `%s` in the Bash tool "
             "(`pause` in place of `off` pauses it), then answer. A correction, a question or a new instruction is not "
@@ -1420,9 +1465,12 @@ def hook_prompt(inp):
             finish(st, cfg, "off", "deadline reached (%s) - the user is back" % local_label(parse_iso(st.get("until")),
                                                                                            now), quiet=True)
             st["off_notified"] = True
+            text = "AUTOPILOT has reached its deadline and is now OFF in this chat. Answer this message normally."
+            if rearm_due(p, st, now):
+                st["rearm_hint_at"] = iso(now)
+                text += " " + rearm_note(st, now)
             save_state(st)
-            return context("UserPromptSubmit", "AUTOPILOT has reached its deadline and is now OFF in this chat. "
-                                               "Answer this message normally.")
+            return context("UserPromptSubmit", text)
         req = stop_request(p, window=300)
         if req:
             word = "PAUSED" if req == "pause" else "OFF"
@@ -1447,14 +1495,20 @@ def hook_prompt(inp):
             return context("UserPromptSubmit", "AUTOPILOT is ON again in this chat (it had stopped on API errors or a "
                                                "usage limit, not by the user's choice) until %s. Answer this message; "
                                                "after it the chat continues on its own." % local_label(until, now))
+    parts = []
     if not st.get("off_notified") and st.get("stopped_at"):
         st["off_notified"] = True
-        save_state(st)
-        return context("UserPromptSubmit", "AUTOPILOT is %s in this chat since %s: %s. A summary that says it is on is "
-                                           "out of date. The user can turn it on with /autopilot <deadline> [task]."
-                       % (str(st.get("status")).upper(), local_label(parse_iso(st.get("stopped_at")), now),
-                          st.get("stop_reason") or "?"))
-    return 0
+        parts.append("AUTOPILOT is %s in this chat since %s: %s. A summary that says it is on is out of date. The user "
+                     "can turn it on again with /autopilot <deadline> [task], or ask you to (then use the `autopilot` "
+                     "skill)." % (str(st.get("status")).upper(), local_label(parse_iso(st.get("stopped_at")), now),
+                                  st.get("stop_reason") or "?"))
+    if rearm_due(p, st, now):
+        st["rearm_hint_at"] = iso(now)
+        parts.append(rearm_note(st, now))
+    if not parts:
+        return 0
+    save_state(st)
+    return context("UserPromptSubmit", " ".join(parts))
 
 
 def _block(text):

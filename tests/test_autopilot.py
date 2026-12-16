@@ -1177,5 +1177,104 @@ class PlainStopWordsHook(HookCase):
         self.assertEqual(self.state()["status"], "off")
 
 
+# ---------------------------------------------------------------- 1.0.4: plain words that turn it on again
+REARM_RU = "включи автопилот снова до 7 утра и доделай миграцию"
+REARM_EN = "turn the autopilot back on until 7am and finish the migration"
+
+
+class RearmHint(HookCase):
+    """A chat whose run has ended: a later message that names the autopilot reaches the model with the way to turn it
+    on again. Plain words arm it only through the model, and with many skills installed Claude Code drops the
+    descriptions of the skills used least from its listing (code.claude.com/docs/en/skills, «Skill descriptions are
+    cut short») - an autopilot is armed once a night at most. The hook itself never arms it."""
+
+    def command(self, verb):
+        return 'sh "%s" %s' % (WRAPPER.replace("\\", "/"), verb)
+
+    def note(self, text, sid="S1"):
+        code, data, out, err = self.prompt(text, sid=sid)
+        self.assertEqual(code, 0, err)
+        return ((data or {}).get("hookSpecificOutput") or {}).get("additionalContext", "")
+
+    def end_run(self, how):
+        self.arm()
+        if how == "done":
+            self.stop(msg="All finished.\nAUTOPILOT: DONE")
+        elif how == "blocked":
+            self.stop(msg="I need the 2FA code.\nAUTOPILOT: BLOCKED the 2FA code")
+        elif how == "slash off":
+            self.prompt("/autopilot off")
+        elif how == "word стоп":
+            self.prompt("стоп")
+        elif how == "cli off":
+            self.cli("off", "--session", "S1")
+        elif how == "word пауза":
+            self.prompt("пауза")
+        self.assertNotEqual(self.state()["status"], "on", how)
+
+    def test_every_end_state_points_the_model_at_the_way_back(self):
+        for how in ("done", "blocked", "slash off", "word стоп", "cli off", "word пауза"):
+            self.end_run(how)
+            self.note("спасибо, посмотрю")                          # uses up the one-time notice, if any
+            for text in (REARM_RU, REARM_EN):
+                note = self.note(text)
+                self.assertIn("`autopilot` skill", note, (how, text))
+                self.assertIn(self.command("on --until"), note, (how, text))
+                self.assertIn("--session S1", note, (how, text))
+            self.assertNotEqual(self.state()["status"], "on", how)  # only the model arms it
+
+    def test_a_run_whose_deadline_is_ahead_is_offered_resume(self):
+        for how in ("word стоп", "blocked", "word пауза"):
+            self.end_run(how)
+            self.assertIn(self.command("resume --session S1"), self.note("ладно, включи автопилот обратно"), how)
+        self.end_run("done")                                         # a finished task needs a new run
+        self.assertNotIn("resume", self.note("ладно, включи автопилот обратно"))
+        self.end_run("word пауза")
+        self.patch(until=iso(now() - dt.timedelta(minutes=1)))      # nothing left to resume
+        note = self.note("продолжи автопилот")
+        self.assertNotIn("resume", note)
+        self.assertIn(self.command("on --until"), note)
+
+    def test_a_stop_or_pause_in_an_ended_chat_gets_no_hint(self):
+        self.end_run("slash off")
+        self.note("hello")
+        for text in ("стоп", "выключи автопилот", "stop the autopilot", "pause the autopilot"):
+            self.assertTrue(ap.stop_request(text), text)
+            self.assertNotIn("skill", self.note(text), text)
+
+    def test_talk_about_the_autopilot_is_not_noted_on_every_message(self):
+        self.end_run("slash off")
+        self.note("hello")
+        self.assertIn("`autopilot` skill", self.note("что автопилот сделал за ночь?"))
+        self.assertEqual(self.note("а где лог автопилота?"), "")      # within 30 min and no request words
+        self.assertEqual(self.note("и что автопилот сделал за ночь, кратко?"), "")
+        self.assertEqual(self.note("what did the autopilot work on?"), "")
+        self.assertEqual(self.note("верно, автопилот справился"), "")
+        self.assertIn("`autopilot` skill", self.note(REARM_EN))      # a request is noted every time
+        self.assertIn("`autopilot` skill", self.note("автопилот на всю ночь, пожалуйста"))
+        self.assertIn("`autopilot` skill", self.note("put the autopilot on, please"))
+        self.patch(rearm_hint_at=iso(now() - dt.timedelta(minutes=31)))
+        self.assertIn("`autopilot` skill", self.note("автопилот молодец"))
+
+    def test_the_first_message_after_the_stop_gets_the_notice_and_the_hint(self):
+        self.end_run("done")
+        note = self.note(REARM_RU)
+        self.assertIn("AUTOPILOT is DONE", note)
+        self.assertIn("`autopilot` skill", note)
+
+    def test_a_deadline_reached_on_a_message_that_asks_for_more(self):
+        self.arm()
+        self.patch(until=iso(now() - dt.timedelta(minutes=5)))
+        note = self.note(REARM_RU)
+        self.assertEqual(self.state()["status"], "off")
+        self.assertIn("reached its deadline", note)
+        self.assertIn(self.command("on --until"), note)
+        self.assertNotIn("resume", note)
+
+    def test_a_chat_that_never_had_it_keeps_its_short_note(self):
+        self.assertIn("`autopilot` skill", self.note(REARM_RU, sid="S9"))
+        self.assertEqual(self.note("please refactor the parser", sid="S9"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

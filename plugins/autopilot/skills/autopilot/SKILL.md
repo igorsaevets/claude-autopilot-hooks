@@ -73,5 +73,9 @@ files inside the project; a prompt outside turns the autopilot off and says why.
 - While the autopilot is on, every user message reaches you with a note that names the exact `off` command for this
   chat. When the user asks in other words or another language to end the unattended run, run that command before you
   answer. A correction or a new instruction («хватит рефакторить, займись тестами», "stop using tabs") is not a stop.
+- In a chat whose run has ended, a user message that names the autopilot reaches you with a note that names the exact
+  `on` command for this chat, and `resume` while the old deadline is still ahead. When the user asks in plain words to
+  turn it on again, run `resume` for the same deadline or `on --until "<deadline>" --goal "<task>"` for a new one, then
+  answer. A question or a remark about the autopilot is not such a request.
 - `autopilot list` - every chat on this machine that has it on.
 - `autopilot doctor` - checks Python, the state folder, time zones and compaction settings.

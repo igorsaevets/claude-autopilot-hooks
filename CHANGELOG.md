@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.4 - 2026-12-16
+
+Asking in plain words to turn the autopilot on again, in a chat whose run has ended, now reaches Claude with the way to
+do it.
+
+- In a chat where a run ended (done, blocked, off, paused), a message that names the autopilot tells Claude how to turn
+  it on again: the `autopilot` skill or the exact `on` command for this chat, and `resume` (same deadline) while the old
+  deadline is still ahead and the task was not finished. 1.0.3 said this once, on the first message after the stop, and
+  only as "/autopilot <deadline>"; after a stop typed in words («стоп», "pause") it said nothing at all. Plain words
+  then depended on Claude finding the skill by itself, and Claude Code drops the descriptions of the skills used least
+  when many are installed.
+- The hook still never turns it on by itself, and says nothing to a stop or pause request.
+- A chat that keeps talking about the autopilot gets the note again after 30 minutes, or sooner when the message asks
+  for a run ("again", "until 7", «снова», «до утра»).
+- A deadline reached on a message that asks for more now comes with the same note, and the one-time notice after a stop
+  says the user can also ask Claude to turn it on again.
+
 ## 1.0.3 - 2026-12-16
 
 The plain words people type to stop a run now stop it.
