@@ -1,0 +1,29 @@
+#!/bin/sh
+# autopilot - runs scripts/autopilot.py with the first Python 3.9+ it finds.
+# Claude Code puts this folder on the Bash tool's PATH while the plugin is enabled; the plugin's hooks call it as
+#   sh "${CLAUDE_PLUGIN_ROOT}/bin/autopilot" hook <event>
+# AUTOPILOT_PYTHON=/path/to/python picks the interpreter by hand.
+here=$(dirname "$0")
+script="${CLAUDE_PLUGIN_ROOT:-$here/..}/scripts/autopilot.py"
+[ -f "$script" ] || script="$here/../scripts/autopilot.py"
+
+ok_py() {
+    "$@" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1
+}
+
+if [ -n "$AUTOPILOT_PYTHON" ] && ok_py "$AUTOPILOT_PYTHON"; then
+    exec "$AUTOPILOT_PYTHON" "$script" "$@"
+fi
+for py in python3 python; do
+    if command -v "$py" >/dev/null 2>&1 && ok_py "$py"; then
+        exec "$py" "$script" "$@"
+    fi
+done
+if command -v py >/dev/null 2>&1 && ok_py py -3; then
+    exec py -3 "$script" "$@"
+fi
+
+echo "autopilot: needs Python 3.9 or newer on PATH (or AUTOPILOT_PYTHON=/path/to/python)." >&2
+# A hook must never break the chat: without Python the plugin simply does nothing.
+[ "$1" = "hook" ] && exit 0
+exit 3

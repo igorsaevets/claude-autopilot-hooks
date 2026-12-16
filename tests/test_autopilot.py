@@ -1,0 +1,741 @@
+"""Tests for plugins/autopilot/scripts/autopilot.py - standard library only.
+
+Run: python -m unittest discover -s tests -v
+Every test gets its own AUTOPILOT_HOME and project folder; hooks run as subprocesses exactly as Claude Code runs them.
+"""
+import datetime as dt
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "plugins", "autopilot", "scripts", "autopilot.py")
+WRAPPER = os.path.join(ROOT, "plugins", "autopilot", "bin", "autopilot")
+
+_spec = importlib.util.spec_from_file_location("autopilot", SCRIPT)
+ap = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ap)
+
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+
+
+def has_zone(name):
+    tz, err = ap._zone(name)
+    return err is None
+
+
+# ---------------------------------------------------------------- the deadline parser
+class ParseWhen(unittest.TestCase):
+    def when(self, text, **kw):
+        t, kind, err = ap.parse_when(text, NOW, **kw)
+        self.assertIsNone(err, "%r -> %s" % (text, err))
+        return t, kind
+
+    def local_hm(self, t):
+        loc = t.astimezone()
+        return loc.hour, loc.minute
+
+    def assert_clock(self, text, h, m=0):
+        t, kind = self.when(text)
+        self.assertEqual(kind, "clock", text)
+        self.assertEqual(self.local_hm(t), (h, m), text)
+        self.assertTrue(dt.timedelta(0) < t - NOW <= dt.timedelta(hours=24), text)
+
+    def test_clock_forms(self):
+        self.assert_clock("11:00", 11)
+        self.assert_clock("23:30", 23, 30)
+        self.assert_clock("11am", 11)
+        self.assert_clock("11 pm", 23)
+        self.assert_clock("12am", 0)
+        self.assert_clock("12pm", 12)
+        self.assert_clock("until 11", 11)
+        self.assert_clock("11", 11)
+        self.assert_clock("9.30", 9, 30)
+        self.assert_clock("noon", 12)
+        self.assert_clock("midnight", 0)
+
+    def test_russian_clock_forms(self):
+        self.assert_clock("до 11 утра", 11)
+        self.assert_clock("до 2 дня", 14)
+        self.assert_clock("в 9 вечера", 21)
+        self.assert_clock("до 11", 11)
+        self.assert_clock("до полуночи".replace("полуночи", "полночь"), 0)
+
+    def assert_duration(self, text, seconds):
+        t, kind = self.when(text)
+        self.assertEqual(kind, "duration", text)
+        self.assertEqual(int((t - NOW).total_seconds()), seconds, text)
+
+    def test_durations(self):
+        self.assert_duration("3h", 3 * 3600)
+        self.assert_duration("90m", 90 * 60)
+        self.assert_duration("2h30m", 9000)
+        self.assert_duration("1.5h", 5400)
+        self.assert_duration("for 2 hours", 7200)
+        self.assert_duration("for an hour", 3600)
+        self.assert_duration("in 45 minutes", 2700)
+        self.assert_duration("на 2 часа", 7200)
+        self.assert_duration("через 30 минут", 1800)
+        self.assert_duration("на 2 дня", 2 * 86400)
+        self.assert_duration("на час", 3600)
+        self.assert_duration("полчаса", 1800)
+
+    def test_day_words(self):
+        t, kind = self.when("tomorrow 9am")
+        self.assertEqual(self.local_hm(t), (9, 0))
+        self.assertGreater(t - NOW, dt.timedelta(hours=9))
+        t2, _ = self.when("завтра в 9")
+        self.assertEqual(t, t2)
+
+    def test_iso_and_offsets(self):
+        t, kind = self.when("2026-12-16T11:00-08:00")
+        self.assertEqual(t, dt.datetime(2026, 12, 16, 19, 0, tzinfo=UTC))
+        t, kind = self.when("11:00 UTC-8")      # 02:00 at UTC-8 now -> 11:00 there is later today
+        self.assertEqual(t, dt.datetime(2026, 12, 15, 19, 0, tzinfo=UTC))
+        t, kind = self.when("09:00 +03:00")     # 13:00 at UTC+3 now -> tomorrow 09:00 there
+        self.assertEqual(t, dt.datetime(2026, 12, 16, 6, 0, tzinfo=UTC))
+
+    @unittest.skipUnless(has_zone("America/Los_Angeles"), "no time-zone database on this machine")
+    def test_named_zone(self):
+        t, _ = self.when("11am PT")
+        self.assertEqual(t, dt.datetime(2026, 12, 15, 19, 0, tzinfo=UTC))   # PST is UTC-8 in December
+        t2, _ = self.when("11:00 America/Los_Angeles")
+        self.assertEqual(t, t2)
+
+    def test_forever(self):
+        for text in ("forever", "until stopped", "until I stop you", "пока не остановлю", "бессрочно"):
+            t, kind = self.when(text)
+            self.assertEqual(kind, "forever", text)
+            self.assertEqual(t - NOW, dt.timedelta(hours=24), text)
+
+    def test_errors(self):
+        for text in ("2026-12-14T09:00Z", "banana", "", "до 25:00"):
+            t, kind, err = ap.parse_when(text, NOW)
+            self.assertIsNotNone(err, text)
+        t, kind, err = ap.parse_when("2027-03-01T00:00Z", NOW)
+        self.assertIn("days away", err)
+        t, kind, err = ap.parse_when("11", NOW, allow_bare=False)
+        self.assertIsNotNone(err)
+
+
+class SplitWhenTask(unittest.TestCase):
+    cfg = dict(ap.DEFAULTS)
+
+    def split(self, text):
+        return ap.split_when_task(text.split(), self.cfg, NOW)
+
+    def test_deadline_then_task(self):
+        t, kind, task, err = self.split("until 11am fix the parser")
+        self.assertIsNone(err)
+        self.assertEqual(kind, "clock")
+        self.assertEqual(task, "fix the parser")
+        t, kind, task, err = self.split("на 2 часа почини парсер")
+        self.assertEqual((kind, task), ("duration", "почини парсер"))
+        t, kind, task, err = self.split("пока не остановлю почини парсер")
+        self.assertEqual((kind, task), ("forever", "почини парсер"))
+        t, kind, task, err = self.split("on 3h")
+        self.assertEqual((kind, task), ("duration", ""))
+
+    def test_no_deadline(self):
+        t, kind, task, err = self.split("3 fix the bug")
+        self.assertEqual((kind, task), ("default", "3 fix the bug"))
+        self.assertEqual(t - NOW, dt.timedelta(hours=8))
+        t, kind, task, err = self.split("")
+        self.assertEqual((kind, task), ("default", ""))
+
+    def test_separator(self):
+        t, kind, task, err = self.split("tomorrow 9am -- deploy at 11")
+        self.assertEqual((kind, task), ("clock", "deploy at 11"))
+
+    def test_past_time_is_an_error(self):
+        t, kind, task, err = self.split("2026-12-14T09:00Z do it")
+        self.assertIn("passed", err)
+
+    def test_readme_examples(self):
+        """Every deadline the READMEs show must parse the way they say."""
+        for text, kind, task in (("until 11am", "clock", ""), ("до 11", "clock", ""),
+                                 ("3h fix the flaky tests", "duration", "fix the flaky tests"),
+                                 ("3h почини падающие тесты", "duration", "почини падающие тесты"),
+                                 ("tomorrow 9am -- refactor the parser", "clock", "refactor the parser"),
+                                 ("завтра в 9 -- перепиши парсер", "clock", "перепиши парсер"),
+                                 ("forever", "forever", ""), ("пока не остановлю", "forever", ""),
+                                 ("2026-12-16T11:00+03:00", "date", ""), ("11:00 UTC+3", "clock", ""),
+                                 ("до 2 дня", "clock", ""), ("в 9 вечера", "clock", ""), ("на 2 дня", "duration", "")):
+            t, k, rest, err = self.split(text)
+            self.assertIsNone(err, text)
+            self.assertEqual((k, rest), (kind, task), text)
+        if has_zone("Europe/Moscow"):
+            for text in ("11:00 MSK", "9am Europe/Berlin", "11am PT"):
+                t, k, rest, err = self.split(text)
+                self.assertEqual((err, k, rest), (None, "clock", ""), text)
+
+
+class Packaging(unittest.TestCase):
+    def load(self, *parts):
+        with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_manifests_agree(self):
+        market = self.load(".claude-plugin", "marketplace.json")
+        plugin = self.load("plugins", "autopilot", ".claude-plugin", "plugin.json")
+        self.assertEqual(plugin["version"], ap.VERSION)
+        entry = market["plugins"][0]
+        self.assertEqual(entry["name"], plugin["name"])
+        self.assertTrue(os.path.isdir(os.path.join(ROOT, entry["source"])))
+
+    def test_every_hook_has_a_handler(self):
+        hooks = self.load("plugins", "autopilot", "hooks", "hooks.json")["hooks"]
+        names = {"UserPromptSubmit": "prompt", "Stop": "stop", "PreCompact": "precompact",
+                 "SessionStart": "sessionstart", "StopFailure": "stopfailure", "Notification": "notification"}
+        self.assertEqual(set(hooks), set(names))
+        for event, groups in hooks.items():
+            for g in groups:
+                for h in g["hooks"]:
+                    self.assertTrue(h["command"].endswith("hook " + names[event]), h["command"])
+                    self.assertIn(names[event], ap.HOOKS)
+                    self.assertIn('"${CLAUDE_PLUGIN_ROOT}/bin/autopilot"', h["command"])
+        wait = hooks["StopFailure"][0]["hooks"][0]
+        self.assertTrue(wait["asyncRewake"])
+        self.assertGreater(wait["timeout"], ap.DEFAULTS["max_wait_seconds"])
+
+
+# ---------------------------------------------------------------- small helpers of the engine
+class Helpers(unittest.TestCase):
+    def test_handoff_need(self):
+        self.assertEqual(ap.handoff_need("# T\n▶ x\n**Нужно от тебя:** ничего."), "")
+        self.assertEqual(ap.handoff_need("# T\n**Needed from you:** nothing"), "")
+        self.assertEqual(ap.handoff_need("# T\n**Нужно от тебя:** пароль от сервера"), "пароль от сервера")
+        self.assertEqual(ap.handoff_need("# T\n**Нужно от тебя:** нет доступа к серверу"), "нет доступа к серверу")
+        self.assertTrue(ap.handoff_need("# T\n**Нужно от тебя:**\n1. **Что сделать** - введи код 2FA"))
+        self.assertEqual(ap.handoff_need("**Нужно от тебя:** код\n...\n**Нужно от тебя:** ничего."), "")
+
+    def test_tail_markers(self):
+        quoted = "I will write `AUTOPILOT: DONE` at the end.\n" + "\n".join("line %d" % i for i in range(9))
+        self.assertIsNone(ap.MARK_DONE.search(ap.tail_lines(quoted)))
+        self.assertIsNotNone(ap.MARK_DONE.search(ap.tail_lines("All done.\n\n**AUTOPILOT: DONE**")))
+
+    def test_parse_next(self):
+        d = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(d, "p1.md"), "w", encoding="utf-8") as f:
+                f.write("task")
+            path = os.path.join(d, "NOW.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# State\n\n## NEXT (for «продолжай»)\nStatus: READY · written by T1\nPrompt: `p1.md`\n\n## Log\n")
+            nxt = ap.parse_next(path)
+            self.assertTrue(nxt["ready"])
+            self.assertEqual(nxt["prompt"], os.path.normpath(os.path.join(d, "p1.md")))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_stop_phrase(self):
+        on = ["stop the autopilot", "please turn off autopilot", "выключи автопилот", "автопилот выключи",
+              "останови пожалуйста автопилот", "autopilot off", "Autopilot: stop"]
+        off = ["don't stop the autopilot", "не выключай автопилот", "What does autopilot do when I stop typing?",
+               "the autopilot works well", "stop. Autopilot is fine"]
+        for text in on:
+            self.assertTrue(ap.STOP_PHRASE.search(text), text)
+        for text in off:
+            self.assertFalse(ap.STOP_PHRASE.search(text), text)
+
+
+# ---------------------------------------------------------------- hooks, as Claude Code runs them
+def iso(t):
+    return ap.iso(t)
+
+
+def now():
+    return dt.datetime.now(UTC)
+
+
+class HookCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="autopilot-test-")
+        self.home = os.path.join(self.tmp, "home")
+        self.project = os.path.join(self.tmp, "project")
+        os.makedirs(self.project)
+        self.transcript = os.path.join(self.tmp, "transcript.jsonl")
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("CLAUDE_", "AUTOPILOT_"))}
+        self.env.update({"AUTOPILOT_HOME": self.home, "AUTOPILOT_NO_SLEEP": "1", "CLAUDE_PROJECT_DIR": self.project,
+                         "PYTHONIOENCODING": "utf-8"})
+        self._old_home = os.environ.get("AUTOPILOT_HOME")
+        os.environ["AUTOPILOT_HOME"] = self.home
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("AUTOPILOT_HOME", None)
+        else:
+            os.environ["AUTOPILOT_HOME"] = self._old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- running
+    def cli(self, *args):
+        r = subprocess.run([sys.executable, SCRIPT] + list(args), env=self.env, cwd=self.project,
+                           capture_output=True, timeout=60)
+        return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8")
+
+    def hook(self, event, sid="S1", **inp):
+        inp.setdefault("session_id", sid)
+        inp.setdefault("cwd", self.project)
+        inp.setdefault("transcript_path", self.transcript)
+        r = subprocess.run([sys.executable, SCRIPT, "hook", event], input=json.dumps(inp).encode("utf-8"),
+                           env=self.env, cwd=self.project, capture_output=True, timeout=60)
+        out = r.stdout.decode("utf-8")
+        data = None
+        if out.strip().startswith("{"):
+            data = json.loads(out)
+        return r.returncode, data, out, r.stderr.decode("utf-8")
+
+    def prompt(self, text, sid="S1"):
+        return self.hook("prompt", sid=sid, prompt=text)
+
+    def stop(self, sid="S1", msg="Working on it.", **kw):
+        return self.hook("stop", sid=sid, last_assistant_message=msg, **kw)
+
+    # -- state
+    def state(self, sid="S1"):
+        return ap.load_state(sid)
+
+    def patch(self, sid="S1", **kw):
+        st = ap.load_state(sid)
+        st.update(kw)
+        ap.save_state(st)
+
+    def arm(self, sid="S1", args="2h fix the parser"):
+        code, data, out, err = self.prompt("/autopilot " + args, sid=sid)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(sid).get("status"), "on", out + err)
+        return data
+
+    # -- transcript
+    def write_transcript(self, *entries):
+        with open(self.transcript, "w", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+
+    @staticmethod
+    def reply(t, ctx=None, error=False):
+        d = {"type": "assistant", "timestamp": iso(t), "isSidechain": False,
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}
+        if ctx:
+            d["message"]["usage"] = {"input_tokens": 10, "cache_creation_input_tokens": 0,
+                                     "cache_read_input_tokens": ctx - 10, "output_tokens": 5}
+        if error:
+            d["isApiErrorMessage"] = True
+            d["message"]["content"] = [{"type": "text", "text": "API Error: 500"}]
+        return d
+
+    @staticmethod
+    def tool_result(t, is_error=False):
+        return {"type": "user", "timestamp": iso(t), "isSidechain": False,
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                         "content": "ok", "is_error": is_error}]}}
+
+
+class CommandLine(HookCase):
+    def test_help_never_arms(self):
+        code, out, err = self.cli("on", "--help")
+        self.assertEqual(code, 0)
+        self.assertIn("usage", out)
+        self.assertFalse(os.path.isdir(os.path.join(self.home, "sessions")))
+
+    def test_on_status_off_list(self):
+        code, out, err = self.cli("on", "2h", "--goal", "ship it", "--session", "S1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Autopilot ON", out)
+        st = self.state()
+        self.assertEqual((st["status"], st["goal"], st["until_kind"]), ("on", "ship it", "duration"))
+        code, out, err = self.cli("status", "--session", "S1")
+        self.assertIn("ON", out)
+        code, out, err = self.cli("list")
+        self.assertIn("S1", out)
+        code, out, err = self.cli("off", "--session", "S1")
+        self.assertEqual(self.state()["status"], "off")
+        code, out, err = self.cli("list")
+        self.assertIn("No chat", out)
+        code, out, err = self.cli("list", "--all")
+        self.assertIn("S1", out)
+
+    def test_on_needs_a_session(self):
+        code, out, err = self.cli("on", "2h")
+        self.assertEqual(code, 2)
+        self.assertIn("CLAUDE_CODE_SESSION_ID", err)
+
+    def test_bad_deadline(self):
+        code, out, err = self.cli("on", "--until", "banana", "--session", "S1")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.state(), {})
+
+    def test_doctor(self):
+        code, out, err = self.cli("doctor")
+        self.assertIn("VERDICT:", out)
+
+    @unittest.skipUnless(shutil.which("sh") and os.name != "nt", "sh wrapper is tested on macOS/Linux")
+    def test_sh_wrapper(self):
+        r = subprocess.run(["sh", WRAPPER, "--version"], env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ap.VERSION, r.stdout.decode())
+
+
+class SlashCommand(HookCase):
+    def test_arm_without_task_blocks_the_prompt(self):
+        code, data, out, err = self.prompt("/autopilot 2h")
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("Autopilot ON", data["reason"])
+        st = self.state()
+        self.assertEqual(st["status"], "on")
+        left = ap.parse_iso(st["until"]) - now()
+        self.assertTrue(dt.timedelta(minutes=119) < left <= dt.timedelta(hours=2))
+
+    def test_arm_with_task_lets_it_through(self):
+        code, data, out, err = self.prompt("/autopilot:autopilot until 11pm fix the parser")
+        self.assertNotIn("decision", data)
+        ctx = data["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("AUTOPILOT is ON", ctx)
+        self.assertIn("fix the parser", ctx)
+        self.assertEqual(self.state()["goal"], "fix the parser")
+
+    def test_help_and_status_never_arm(self):
+        for text in ("/autopilot help", "/autopilot --help", "/autopilot status"):
+            code, data, out, err = self.prompt(text)
+            self.assertEqual(data["decision"], "block", text)
+        self.assertNotEqual(self.state().get("status"), "on")
+
+    def test_off_pause_resume(self):
+        self.arm()
+        code, data, out, err = self.prompt("/autopilot pause")
+        self.assertEqual(self.state()["status"], "paused")
+        code, data, out, err = self.stop()
+        self.assertIsNone(data)                           # paused: the turn may end
+        self.prompt("/autopilot resume")
+        self.assertEqual(self.state()["status"], "on")
+        code, data, out, err = self.prompt("/autopilot off")
+        self.assertIn("OFF", data["reason"])
+        self.assertEqual(self.state()["status"], "off")
+
+    def test_bare_command_when_on_shows_status(self):
+        self.arm()
+        code, data, out, err = self.prompt("/autopilot")
+        self.assertIn("Autopilot in this chat", data["reason"])
+
+    def test_bad_deadline_explains(self):
+        code, data, out, err = self.prompt("/autopilot 2026-12-01T09:00Z do it")
+        self.assertIn("passed", data["reason"])
+        self.assertEqual(self.state(), {})
+
+    def test_other_prompts_are_left_alone(self):
+        code, data, out, err = self.prompt("please refactor the parser")
+        self.assertEqual((code, out.strip()), (0, ""))
+
+
+class StopHook(HookCase):
+    def test_unarmed_chat_is_untouched(self):
+        code, data, out, err = self.stop()
+        self.assertEqual((code, out), (0, ""))
+
+    def test_chats_are_isolated(self):
+        self.arm("A")
+        code, data, out, err = self.stop(sid="B")
+        self.assertEqual(out, "")
+        code, data, out, err = self.stop(sid="A")
+        self.assertEqual(data["decision"], "block")
+
+    def test_continues_with_the_goal(self):
+        self.arm()
+        code, data, out, err = self.stop()
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("fix the parser", data["reason"])
+        self.assertIn("AUTOPILOT: DONE", data["reason"])
+        self.assertEqual(self.state()["turns"], 1)
+
+    def test_done_marker(self):
+        self.arm()
+        code, data, out, err = self.stop(msg="Tests pass.\n\nAUTOPILOT: DONE")
+        self.assertNotIn("decision", data)
+        self.assertIn("finished", data["systemMessage"])
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_quoted_marker_does_not_stop(self):
+        self.arm()
+        msg = "Rule: end with `AUTOPILOT: DONE` when finished.\n" + "\n".join("step %d" % i for i in range(8))
+        code, data, out, err = self.stop(msg=msg)
+        self.assertEqual(data["decision"], "block")
+
+    def test_blocked_marker(self):
+        self.arm()
+        code, data, out, err = self.stop(msg="Need a code.\nAUTOPILOT: BLOCKED the 2FA code from your phone")
+        st = self.state()
+        self.assertEqual(st["status"], "blocked")
+        self.assertIn("2FA", st["stop_reason"])
+
+    def test_handoff_answers(self):
+        self.arm()
+        code, data, out, err = self.stop(msg="# T1 - parser\n...\n▶ Следующий промт: `x.md`\n**Нужно от тебя:** ничего.")
+        self.assertEqual(data["decision"], "block")
+        code, data, out, err = self.stop(msg="# T1\n▶ Следующий промт: нет - всё сделано\n**Нужно от тебя:** ничего.")
+        self.assertEqual(self.state()["status"], "done")
+        self.arm()
+        code, data, out, err = self.stop(msg="# T2\n▶ x\n**Нужно от тебя:**\n1. **Что сделать** - введи код")
+        self.assertEqual(self.state()["status"], "blocked")
+
+    def test_background_work_lets_the_turn_end(self):
+        self.arm()
+        code, data, out, err = self.stop(background_tasks=[{"id": "b1"}])
+        self.assertEqual(out, "")
+        self.assertEqual(self.state()["status"], "on")
+
+    def test_deadline_wrapup_then_off(self):
+        self.arm()
+        self.patch(until=iso(now() - dt.timedelta(minutes=1)))
+        code, data, out, err = self.stop()
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("deadline has passed", data["reason"])
+        code, data, out, err = self.stop()
+        self.assertNotIn("decision", data or {})
+        st = self.state()
+        self.assertEqual(st["status"], "off")
+        self.assertIn("deadline", st["stop_reason"])
+
+    def test_max_turns(self):
+        self.arm()
+        self.patch(max_turns=2)
+        self.stop()
+        self.stop()
+        code, data, out, err = self.stop()
+        self.assertEqual(self.state()["status"], "off")
+        self.assertIn("continuations used", self.state()["stop_reason"])
+
+    def test_no_progress_turns_it_off(self):
+        self.arm()
+        self.write_transcript(self.reply(now() - dt.timedelta(minutes=5), ctx=1000))
+        for _ in range(3):
+            code, data, out, err = self.stop()
+            self.assertEqual(data["decision"], "block")
+        code, data, out, err = self.stop()
+        st = self.state()
+        self.assertEqual(st["status"], "off")
+        self.assertIn("without a successful tool call", st["stop_reason"])
+
+    def test_progress_resets_the_streak(self):
+        self.arm()
+        self.stop()
+        self.stop()
+        self.assertEqual(self.state()["no_progress"], 1)
+        self.write_transcript(self.tool_result(now() + dt.timedelta(seconds=1)))
+        self.stop()
+        self.assertEqual(self.state()["no_progress"], 0)
+
+    def write_queue(self, status, prompt="p1.md"):
+        with open(os.path.join(self.project, prompt), "w", encoding="utf-8") as f:
+            f.write("do the next thing")
+        with open(os.path.join(self.project, "NOW.md"), "w", encoding="utf-8") as f:
+            f.write("# Project state\n\n## NEXT\nStatus: %s\nPrompt: `%s`\n" % (status, prompt))
+
+    def test_queue_ready_dispatches_once(self):
+        self.write_queue("READY")
+        self.arm(args="2h")
+        code, data, out, err = self.stop()
+        self.assertIn("NEXT is READY", data["reason"])
+        self.assertIn("p1.md", data["reason"])
+        code, data, out, err = self.stop()
+        st = self.state()
+        self.assertEqual(st["status"], "off")
+        self.assertIn("already started", st["stop_reason"])
+
+    def test_queue_taken_then_none(self):
+        self.write_queue("TAKEN by T1")
+        self.arm(args="2h")
+        code, data, out, err = self.stop()
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("TAKEN", data["reason"])
+        self.write_queue("NONE")
+        code, data, out, err = self.stop()
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_a_goal_ignores_the_queue(self):
+        self.write_queue("READY")
+        self.arm(args="2h fix the parser")
+        code, data, out, err = self.stop()
+        self.assertNotIn("NEXT is READY", data["reason"])
+
+    def test_one_chat_per_queued_prompt(self):
+        self.write_queue("READY")
+        self.arm("A", args="2h")
+        self.arm("B", args="2h")
+        code, data, out, err = self.stop(sid="A")
+        self.assertIn("NEXT is READY", data["reason"])
+        code, data, out, err = self.stop(sid="B")
+        st = self.state("B")
+        self.assertEqual(st["status"], "off")
+        self.assertIn("already being worked on", st["stop_reason"])
+
+
+class PreCompactHook(HookCase):
+    def compact(self, trigger="auto"):
+        return self.hook("precompact", trigger=trigger)
+
+    def test_unarmed_chat_is_untouched(self):
+        self.write_transcript(self.reply(now(), ctx=300000))
+        code, data, out, err = self.compact()
+        self.assertEqual((code, out), (0, ""))
+
+    def test_defers_mid_turn(self):
+        self.arm()
+        self.patch(context_window=1000000)
+        self.write_transcript(self.reply(now() + dt.timedelta(seconds=5), ctx=300000))
+        code, data, out, err = self.compact()
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("deferred", data["reason"])
+
+    def test_allows_at_the_ceiling(self):
+        self.arm()
+        self.patch(context_window=1000000)
+        self.write_transcript(self.reply(now() + dt.timedelta(seconds=5), ctx=470000))
+        code, data, out, err = self.compact()
+        self.assertIsNone(data)
+        self.assertIn("AUTOPILOT is ON", out)
+
+    def test_small_window_ceiling(self):
+        self.arm()
+        self.patch(context_window=200000)
+        self.write_transcript(self.reply(now() + dt.timedelta(seconds=5), ctx=150000))
+        code, data, out, err = self.compact()
+        self.assertEqual(data["decision"], "block")
+        self.write_transcript(self.reply(now() + dt.timedelta(seconds=5), ctx=170000))
+        code, data, out, err = self.compact()
+        self.assertIsNone(data)
+
+    def test_allows_at_a_turn_boundary(self):
+        self.arm()
+        self.write_transcript(self.reply(now() - dt.timedelta(minutes=1), ctx=300000))
+        code, data, out, err = self.compact()
+        self.assertIsNone(data)
+        self.assertEqual(self.state()["last_compact"], "boundary")
+
+    def test_allows_when_idle(self):
+        self.arm()
+        self.patch(boundary_at=None)
+        self.write_transcript(self.reply(now() - dt.timedelta(minutes=55), ctx=300000))
+        code, data, out, err = self.compact()
+        self.assertIsNone(data)
+        self.assertEqual(self.state()["last_compact"], "idle")
+
+    def test_manual_and_recovery(self):
+        self.arm()
+        self.write_transcript(self.reply(now() + dt.timedelta(seconds=5), ctx=300000))
+        code, data, out, err = self.compact(trigger="manual")
+        self.assertIsNone(data)
+        self.write_transcript(self.reply(now() + dt.timedelta(seconds=5), ctx=300000),
+                              self.reply(now() + dt.timedelta(seconds=6), error=True))
+        code, data, out, err = self.compact()
+        self.assertIsNone(data)
+        self.assertEqual(self.state()["last_compact"], "after-api-error")
+
+
+class SessionStartHook(HookCase):
+    def test_on_after_compaction(self):
+        self.arm()
+        code, data, out, err = self.hook("sessionstart", source="compact")
+        self.assertIn("AUTOPILOT is ON", data["hookSpecificOutput"]["additionalContext"])
+
+    def test_off_warns_a_stale_summary(self):
+        self.arm()
+        self.prompt("/autopilot off")
+        code, data, out, err = self.hook("sessionstart", source="compact")
+        self.assertIn("out of date", data["hookSpecificOutput"]["additionalContext"])
+
+    def test_never_armed(self):
+        code, data, out, err = self.hook("sessionstart", source="compact")
+        self.assertEqual(out, "")
+
+
+class StopFailureHook(HookCase):
+    def fail(self, error, details="", **kw):
+        return self.hook("stopfailure", error=error, error_details=details, **kw)
+
+    def test_usage_limit_waits_and_wakes(self):
+        self.arm()
+        t = (now() + dt.timedelta(minutes=70)).astimezone()
+        h12 = t.hour % 12 or 12
+        text = "You've hit your usage limit · resets %d:%02d%s" % (h12, t.minute, "pm" if t.hour >= 12 else "am")
+        code, data, out, err = self.fail("rate_limit", text)
+        self.assertEqual(code, 2, err)
+        self.assertIn("usage limit", err)
+        self.assertEqual(self.state()["status"], "on")
+
+    def test_fatal_error_turns_it_off(self):
+        self.arm()
+        code, data, out, err = self.fail("authentication_failed")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.state()["status"], "off")
+
+    def test_errors_back_off_then_stop_and_resume_on_prompt(self):
+        self.arm()
+        for n in range(4):
+            code, data, out, err = self.fail("server_error")
+            self.assertEqual(code, 2, "attempt %d: %s" % (n + 1, err))
+        code, data, out, err = self.fail("server_error")
+        st = self.state()
+        self.assertEqual((code, st["status"], st["resume_on_prompt"]), (0, "off", True))
+        code, data, out, err = self.prompt("are you there?")
+        self.assertIn("ON again", data["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.state()["status"], "on")
+
+    def test_subagent_errors_are_only_logged(self):
+        self.arm()
+        code, data, out, err = self.fail("server_error", agent_id="a1")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.state().get("errors_in_row"), 0)
+
+    def test_no_wake_when_the_user_is_back(self):
+        self.arm()
+        self.patch(last_user_at=iso(now() + dt.timedelta(minutes=1)))
+        code, data, out, err = self.fail("server_error")
+        self.assertEqual(code, 0)
+
+
+class UserWords(HookCase):
+    def test_stop_phrase_turns_it_off(self):
+        self.arm()
+        code, data, out, err = self.prompt("ok, stop the autopilot please")
+        self.assertEqual(self.state()["status"], "off")
+        self.assertIn("OFF", data["systemMessage"])
+
+    def test_negated_or_far_phrase_keeps_it_on(self):
+        self.arm()
+        self.prompt("не выключай автопилот, просто проверь тесты")
+        self.prompt(("x" * 400) + " autopilot off")
+        self.assertEqual(self.state()["status"], "on")
+
+    def test_message_after_the_deadline(self):
+        self.arm()
+        self.patch(until=iso(now() - dt.timedelta(minutes=5)))
+        code, data, out, err = self.prompt("I'm back")
+        self.assertEqual(self.state()["status"], "off")
+        self.assertIn("deadline", data["hookSpecificOutput"]["additionalContext"])
+
+    def test_off_notice_only_once(self):
+        self.arm()
+        self.prompt("/autopilot off")
+        code, data, out, err = self.prompt("hello")
+        self.assertIn("OFF", data["hookSpecificOutput"]["additionalContext"])
+        code, data, out, err = self.prompt("hello again")
+        self.assertEqual(out, "")
+
+    def test_permission_prompt_marks_a_stall(self):
+        self.arm()
+        self.hook("notification", notification_type="permission_prompt", message="Claude needs your permission")
+        self.assertIn("stalled_at", self.state())
+        code, out, err = self.cli("status", "--session", "S1")
+        self.assertIn("STALLED", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

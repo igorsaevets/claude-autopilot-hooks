@@ -1,0 +1,1522 @@
+#!/usr/bin/env python3
+"""autopilot - keep a Claude Code chat working on its own until a deadline.
+
+The plugin's hooks run `autopilot hook <event>` with the hook's JSON on stdin; people and Claude run the same file from a
+shell (`autopilot on --until 11:00`, `autopilot status`). Standard library only, Python 3.9 or newer.
+
+Everything is per chat. Chat <session_id> keeps its state in <home>/sessions/<session_id>.json, so a deadline set in one
+chat never reaches another. <home> is $AUTOPILOT_HOME, else $CLAUDE_CONFIG_DIR/autopilot, else ~/.claude/autopilot.
+Settings, later wins: built-in defaults, <home>/config.json, <project>/.claude/autopilot.json, what the chat armed with.
+
+Every hook fails open: an exception goes to <home>/errors.log and the chat carries on as if the plugin were absent.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+VERSION = "1.0.0"
+
+DEFAULTS = {
+    "default_hours": 8,          # /autopilot with no deadline
+    "forever_hours": 24,         # "until I stop you"
+    "max_days": 30,              # a deadline further away is refused
+    "max_turns": 200,            # continuations one arming may send
+    "no_progress_cap": 3,        # continued turns in a row without one successful tool call
+    "compact_gate": True,        # defer auto-compaction to the next turn boundary
+    "ceiling_tokens": 460000,    # ... but never past this context size
+    "ceiling_ratio": 0.8,        # ... nor past this share of the model's context window
+    "assumed_window": 200000,    # window size until a Stop hook reports the real one
+    "idle_minutes": 50,          # a chat idle this long may compact at any time
+    "boundary_minutes": 30,      # how long a turn boundary stays open for a compaction
+    "queue": "auto",             # a NOW.md-style queue: a path, "auto" (look for one) or null
+    "continue_prefix": "",       # first line of every continuation, e.g. "Continue."
+    "append_file": None,         # a file appended to every continuation (a ```text fence inside it wins)
+    "wrapup": True,              # at the deadline: one last turn to reach a safe stop and summarise
+    "wrapup_minutes": 15,        # warn the model this close to the deadline
+    "error_cap": 4,              # API errors in a row waited out before the autopilot gives up
+    "limit_poll_hours": 6,       # how long a usage limit is waited out
+    "max_wait_seconds": 3300,    # one wait inside the StopFailure hook (its timeout in hooks.json is 3600)
+    "notify_command": None,      # a shell command run when the autopilot stops in a chat
+    "keep_days": 14,             # finished chats' files are pruned after this many days
+}
+
+MARK_DONE = re.compile(r"(?mi)^[ \t>*_`#-]*AUTOPILOT:\s*DONE\b")
+MARK_BLOCKED = re.compile(r"(?mi)^[ \t>*_`#-]*AUTOPILOT:\s*BLOCKED\b[ \t:*_`-]*(.*)$")
+# The two-halves handoff format (plugin long-project-handoff): a final answer opens with a heading and carries a ▶ line.
+NEED_LABEL = re.compile(r"(?i)^[ \t*_#>-]*(?:Нужно от (?:тебя|вас)|Needed from you|Need from you)[ \t]*[:*_]*[ \t]*(.*)$")
+NOTHING = re.compile(r"(?i)^[\W_]*(?:(?:ничего|nothing)\b.*|(?:нет|none|no|n/?a)?[\W_]*)$")
+NO_NEXT = re.compile(r"(?i)▶\s*\**\s*(?:Следующий пром[пт]{1,2}|Next prompt)\s*\**\s*:\s*\**\s*(?:нет|none|no)\b")
+# "stop the autopilot", "выключи автопилот", "autopilot off" - at most one word between, never after a negation.
+STOP_PHRASE = re.compile(
+    r"(?i)(?<!не\s)(?<!not\s)(?<!don't\s)(?<!dont\s)\b(?:выключ\w*|отключ\w*|останови\w*|стоп|хватит|turn\s+off|"
+    r"switch\s+off|stop|disable|pause)\s+(?:[\w'-]+\s+)?(?:автопилот\w*|auto-?pilot)\b|"
+    r"\b(?:автопилот\w*|auto-?pilot)\s*[:,-]?\s*(?:выкл\w*|откл\w*|off|стоп|stop)\b")
+MENTION = re.compile(r"(?i)автопилот|auto-?pilot")
+SLASH = re.compile(r"^\s*/(?:autopilot:)?autopilot(?=\s|$)(.*)$", re.IGNORECASE | re.DOTALL)
+LIMIT_TEXT = re.compile(r"hit\s+your\s+(?:[\w-]+\s+){0,2}limit|usage\s+limit|out\s+of\s+(?:usage\s+)?credits|"
+                        r"limit\s+reached", re.IGNORECASE)
+RESET_RE = re.compile(r"resets\s+(?:on\s+)?(?:(?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+"
+                      r"(?P<day>\d{1,2}),?\s+(?:at\s+)?)?(?P<h>\d{1,2})(?::(?P<mi>\d{2}))?\s*(?P<ap>am|pm)\b"
+                      r"(?:\s*\((?P<tz>[A-Za-z_]+/[A-Za-z_]+)\))?", re.IGNORECASE)
+_MON = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+FATAL_ERRORS = {"authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
+                "model_not_found", "invalid_request", "cloud_credential_error"}
+
+OFF_CMDS = {"off", "stop", "disable", "выкл", "выключи", "выключить", "стоп", "отключи", "отключить", "хватит"}
+STATUS_CMDS = {"status", "статус", "?", "info", "state"}
+PAUSE_CMDS = {"pause", "пауза", "приостанови"}
+RESUME_CMDS = {"resume", "unpause", "возобнови", "возобновить"}
+HELP_CMDS = {"help", "-h", "--help", "помощь", "справка", "usage"}
+ARM_WORDS = {"on", "start", "enable", "вкл", "включи", "включить", "запусти", "go"}
+
+RULES = ("Rules while the user is away: do not ask questions and do not call AskUserQuestion - decide, and say what you "
+         "decided. When the whole task is finished, end your reply with the line `AUTOPILOT: DONE`. If only the user "
+         "can unblock you (a password, 2FA, a payment, a signature, an irreversible step you must not take alone), end "
+         "with `AUTOPILOT: BLOCKED <what you need>`. Waiting for a long job? Run it in the background "
+         "(run_in_background or Monitor): a turn that ends while background work runs is not continued, and the job's "
+         "notification wakes the chat. Compaction is handled for you: never stop to ask for /compact.")
+
+
+# ---------------------------------------------------------------- time
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso(t):
+    if not t:
+        return None
+    u = t.astimezone(dt.timezone.utc)
+    return u.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (u.microsecond // 1000)
+
+
+_ISO = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?)?\s*"
+                  r"(Z|[+-]\d{2}(?::?\d{2})?)?$", re.IGNORECASE)
+
+
+def parse_iso(s, local_if_naive=False):
+    """An ISO-8601 time as an aware datetime, or None. A time without a zone is UTC, or local with local_if_naive."""
+    if not s:
+        return None
+    m = _ISO.match(str(s).strip())
+    if not m:
+        return None
+    y, mo, d, hh, mi, ss, frac, tz = m.groups()
+    try:
+        t = dt.datetime(int(y), int(mo), int(d), int(hh or 0), int(mi or 0), int(ss or 0),
+                        int((frac or "0")[:6].ljust(6, "0")))
+    except ValueError:
+        return None
+    if tz is None:
+        return t.astimezone() if local_if_naive else t.replace(tzinfo=dt.timezone.utc)
+    if tz.upper() == "Z":
+        return t.replace(tzinfo=dt.timezone.utc)
+    digits = tz[1:].replace(":", "")
+    off = dt.timedelta(hours=int(digits[:2]), minutes=int(digits[2:4] or 0))
+    return t.replace(tzinfo=dt.timezone(off if tz[0] == "+" else -off))
+
+
+def span(seconds):
+    s = int(max(0, seconds))
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m = s // 60
+    if d:
+        return "%dd %dh" % (d, h)
+    if h:
+        return "%dh %02dm" % (h, m)
+    return "%dm" % m
+
+
+def local_label(t, now=None):
+    """'Tue 16 Dec 11:00 (local time, UTC-08:00), in 7h 12m'."""
+    if not t:
+        return "-"
+    now = now or utcnow()
+    loc = t.astimezone()
+    z = loc.strftime("%z")
+    zone = "UTC%s%s:%s" % (z[0], z[1:3], z[3:5]) if len(z) >= 5 else "local"
+    delta = (t - now).total_seconds()
+    rel = ("in " + span(delta)) if delta > 0 else (span(-delta) + " ago")
+    return "%s %d %s %s (local time, %s), %s" % (loc.strftime("%a"), loc.day, loc.strftime("%b"),
+                                                 loc.strftime("%H:%M"), zone, rel)
+
+
+# ---------------------------------------------------------------- reading a deadline
+_TZ_ALIASES = {
+    "utc": "UTC", "gmt": "UTC", "z": "UTC",
+    "pt": "America/Los_Angeles", "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles",
+    "la": "America/Los_Angeles", "лос-анджелесу": "America/Los_Angeles",
+    "mt": "America/Denver", "mst": "America/Denver", "mdt": "America/Denver",
+    "ct": "America/Chicago", "cst": "America/Chicago", "cdt": "America/Chicago",
+    "et": "America/New_York", "est": "America/New_York", "edt": "America/New_York", "ny": "America/New_York",
+    "нью-йорку": "America/New_York",
+    "london": "Europe/London", "лондону": "Europe/London", "bst": "Europe/London",
+    "cet": "Europe/Berlin", "cest": "Europe/Berlin", "berlin": "Europe/Berlin", "берлину": "Europe/Berlin",
+    "kyiv": "Europe/Kiev", "kiev": "Europe/Kiev", "киеву": "Europe/Kiev",
+    "msk": "Europe/Moscow", "мск": "Europe/Moscow", "moscow": "Europe/Moscow", "москве": "Europe/Moscow",
+    "jst": "Asia/Tokyo", "tokyo": "Asia/Tokyo",
+}
+_FOREVER = re.compile(r"^(?:forever|indefinitely|no\s+limit|unlimited|until\s+(?:i\s+)?stop(?:ped)?(?:\s+(?:it|you))?|"
+                      r"пока\s+не\s+(?:останов\w*|выключ\w*|отключ\w*|скажу)(?:\s+(?:тебя|вас|его|автопилот))?|"
+                      r"бессрочно|без\s+(?:ограничени\w*|срока|лимита))$")
+_PREP_CLOCK = {"until", "till", "til", "to", "by", "at", "до", "к", "в"}
+_PREP_DUR = {"for", "in", "на", "через"}
+_DAY_WORDS = {"today": 0, "tonight": 0, "сегодня": 0, "tomorrow": 1, "завтра": 1, "послезавтра": 2}
+_CLOCK = re.compile(r"^(\d{1,2})(?:[:.h](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|утра|дня|вечера|ночи|h|ч|часа|часов|час)?$")
+_UNITS = (("d", r"d|days?|дн(?:я|ей)|день|сут(?:ки|ок)", 86400),
+          ("h", r"h|hrs?|hours?|ч|час(?:а|ов)?", 3600),
+          ("m", r"m|mins?|minutes?|м|мин(?:ут[аы]?|уту)?", 60))
+
+
+def _zone(name):
+    if name.upper() == "UTC":
+        return dt.timezone.utc, None
+    try:
+        from zoneinfo import ZoneInfo
+    except ImportError:
+        return None, "named time zones need Python 3.9 or newer"
+    for cand in (name, "/".join(p.title() for p in name.split("/"))):
+        try:
+            return ZoneInfo(cand), None
+        except Exception:
+            continue
+    return None, ("unknown time zone %r here (no tz database? `pip install tzdata`, or write the offset: "
+                  "11:00 UTC-8)" % name)
+
+
+def _split_tz(text):
+    """(text without a trailing time zone, tzinfo or None, error or None)."""
+    m = re.search(r"(?:^|\s)(?:по\s+|in\s+)?((?:utc|gmt)\s*[+-]\s*\d{1,2}(?::?\d{2})?|[+-]\d{2}:?\d{2})$", text, re.I)
+    if m:
+        mm = re.match(r"(?:utc|gmt)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.sub(r"\s+", "", m.group(1)), re.I)
+        off = dt.timedelta(hours=int(mm.group(2)), minutes=int(mm.group(3) or 0))
+        if off > dt.timedelta(hours=14):
+            return text, None, "UTC offset out of range: %s" % m.group(1)
+        return text[:m.start()].strip(), dt.timezone(off if mm.group(1) == "+" else -off), None
+    m = re.search(r"(?:^|\s)(?:по\s+|in\s+)?([A-Za-z]+/[A-Za-z_]+(?:/[A-Za-z_]+)?|[A-Za-zА-Яа-яЁё-]+)$", text)
+    if m:
+        word = m.group(1)
+        name = word if "/" in word else _TZ_ALIASES.get(word.lower())
+        if name:
+            tz, err = _zone(name)
+            if err:
+                return text, None, err
+            return text[:m.start()].strip(), tz, None
+    return text, None, None
+
+
+def _duration(body, days_word_ok):
+    body = body.strip()
+    special = {"час": 3600, "hour": 3600, "an hour": 3600, "a hour": 3600, "one hour": 3600, "полчаса": 1800,
+               "half an hour": 1800, "сутки": 86400, "a day": 86400, "day": 86400, "день": 86400}
+    if body in special:
+        return special[body]
+    total, pos = 0, 0
+    units = [(k, pat, sec) for k, pat, sec in _UNITS]
+    token = re.compile(r"\s*(?:and\s+|и\s+|,\s*)?(\d+(?:[.,]\d+)?)\s*(%s)(?![a-zа-яё])" % "|".join(p for _, p, _ in units))
+    while pos < len(body):
+        m = token.match(body, pos)
+        if not m:
+            return None
+        unit = m.group(2)
+        if unit == "дня" and not days_word_ok:
+            return None                     # «до 2 дня» is 14:00, «на 2 дня» is two days
+        sec = next(s for _, p, s in units if re.fullmatch(p, unit))
+        total += float(m.group(1).replace(",", ".")) * sec
+        pos = m.end()
+    return int(total) if total > 0 else None
+
+
+def parse_when(text, now=None, forever_hours=24, max_days=30, allow_bare=True):
+    """(deadline as an aware UTC datetime, kind, error); kind is clock | duration | date | forever."""
+    now = now or utcnow()
+    raw = " ".join(str(text or "").split()).strip(" .,!;")
+    if not raw:
+        return None, None, "no deadline given"
+    low = raw.lower().replace("ё", "е")
+    if _FOREVER.match(low):
+        return now + dt.timedelta(hours=forever_hours), "forever", None
+    t = parse_iso(raw, local_if_naive=True)
+    if t:
+        return _checked(t, now, "date", max_days)
+    raw2, tz, err = _split_tz(raw)
+    if err:
+        return None, None, err
+    words = raw2.lower().replace("ё", "е").split()
+    mode = None
+    if words and words[0] in _PREP_CLOCK:
+        mode, words = "clock", words[1:]
+    elif words and words[0] in _PREP_DUR:
+        mode, words = "duration", words[1:]
+    body = " ".join(words)
+    if not body:
+        return None, None, "no time after %r" % raw
+    if mode != "clock" and tz is None:
+        secs = _duration(body, days_word_ok=(mode == "duration"))
+        if secs:
+            return _checked(now + dt.timedelta(seconds=secs), now, "duration", max_days)
+        if mode == "duration":
+            return None, None, "could not read the duration %r" % raw
+    day = None
+    m = re.search(r"(?:^|\s)(today|tonight|tomorrow|сегодня|завтра|послезавтра)(?=\s|$)", body)
+    if m:
+        day = _DAY_WORDS[m.group(1)]
+        body = (body[:m.start()] + " " + body[m.end():]).strip()
+    body = re.sub(r"^(?:at|в|до|by|until|к)\s+", "", body)
+    if body in ("noon", "midday", "полдень"):
+        h, mi = 12, 0
+    elif body in ("midnight", "полночь"):
+        h, mi = 0, 0
+    else:
+        mm = _CLOCK.match(body)
+        if not mm:
+            return None, None, "could not read the deadline %r" % raw
+        if not (mm.group(2) or mm.group(3) or mode or day is not None or tz or allow_bare):
+            return None, None, "a bare number is not a deadline here"
+        h, mi, suf = int(mm.group(1)), int(mm.group(2) or 0), (mm.group(3) or "").replace(".", "")
+        if suf in ("am", "утра") and h == 12:
+            h = 0
+        elif suf in ("pm", "дня", "вечера") and h < 12:
+            h += 12
+        elif suf == "ночи":
+            h = 0 if h == 12 else (h + 12 if 9 <= h <= 11 else h)
+        if h > 23 or mi > 59:
+            return None, None, "no such time of day: %r" % raw
+    if tz is not None:
+        base = now.astimezone(tz)
+        target = dt.datetime(base.year, base.month, base.day, h, mi, tzinfo=tz) + dt.timedelta(days=day or 0)
+        if day is None and target <= now:
+            target += dt.timedelta(days=1)
+    else:
+        base = now.astimezone()
+        naive = dt.datetime(base.year, base.month, base.day, h, mi) + dt.timedelta(days=day or 0)
+        target = naive.astimezone()
+        if day is None and target <= now:
+            target = (naive + dt.timedelta(days=1)).astimezone()
+    return _checked(target, now, "clock", max_days)
+
+
+def _checked(t, now, kind, max_days):
+    t = t.astimezone(dt.timezone.utc)
+    if t <= now:
+        return None, None, "that time has already passed: %s" % local_label(t, now)
+    if (t - now).total_seconds() > max_days * 86400:
+        return None, None, "the deadline is more than %d days away" % max_days
+    return t, kind, None
+
+
+def split_when_task(words, cfg, now):
+    """'/autopilot until 11am fix the parser' -> (deadline, kind, task, error). No deadline -> default_hours."""
+    words = list(words)
+    while words and words[0].lower() in ARM_WORDS:
+        words.pop(0)
+    if not words:
+        return now + dt.timedelta(hours=float(cfg["default_hours"])), "default", "", None
+    if "--" in words:
+        i = words.index("--")
+        head, task = " ".join(words[:i]), " ".join(words[i + 1:])
+        if not head:
+            return now + dt.timedelta(hours=float(cfg["default_hours"])), "default", task, None
+        t, kind, err = parse_when(head, now, cfg["forever_hours"], cfg["max_days"])
+        return t, kind, task, err
+    first_err = None
+    for n in range(min(len(words), 7), 0, -1):
+        t, kind, err = parse_when(" ".join(words[:n]), now, cfg["forever_hours"], cfg["max_days"],
+                                  allow_bare=(n == len(words)))
+        if not err:
+            return t, kind, " ".join(words[n:]), None
+        if "passed" in err or "days away" in err or "time zone" in err or "offset" in err:
+            first_err = first_err or err
+    if first_err:
+        return None, None, "", first_err
+    return now + dt.timedelta(hours=float(cfg["default_hours"])), "default", " ".join(words), None
+
+
+# ---------------------------------------------------------------- files
+def home():
+    h = os.environ.get("AUTOPILOT_HOME")
+    if h:
+        return h
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    return os.path.join(base, "autopilot")
+
+
+def _safe(sid):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(sid or ""))[:120] or "unknown"
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def state_path(sid):
+    return os.path.join(home(), "sessions", _safe(sid) + ".json")
+
+
+def load_state(sid):
+    return _read_json(state_path(sid)) if sid else {}
+
+
+def save_state(st):
+    st["updated_at"] = iso(utcnow())
+    _write_json(state_path(st.get("session_id")), st)
+
+
+def project_config_path(project_dir):
+    return os.path.join(project_dir, ".claude", "autopilot.json") if project_dir else None
+
+
+def load_config(project_dir=None):
+    cfg = dict(DEFAULTS)
+    for path, base in ((os.path.join(home(), "config.json"), home()),
+                       (project_config_path(project_dir), project_dir)):
+        if not path or not os.path.isfile(path):
+            continue
+        for k, v in _read_json(path).items():
+            if k in DEFAULTS:
+                if k in ("append_file", "queue") and isinstance(v, str) and v not in ("auto", "") and base:
+                    v = os.path.normpath(os.path.join(base, os.path.expanduser(v)))
+                cfg[k] = v
+    return cfg
+
+
+def _rotate(path, limit):
+    try:
+        if os.path.getsize(path) > limit:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+
+
+def log(sid, event, **kw):
+    path = os.path.join(home(), "logs", _safe(sid) + ".jsonl")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _rotate(path, 512 * 1024)
+        rec = {"ts": iso(utcnow()), "event": event}
+        rec.update({k: v for k, v in kw.items() if v is not None})
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def log_error(where):
+    path = os.path.join(home(), "errors.log")
+    try:
+        os.makedirs(home(), exist_ok=True)
+        _rotate(path, 256 * 1024)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s %s\n%s\n" % (iso(utcnow()), where, traceback.format_exc()))
+    except OSError:
+        pass
+
+
+def prune(keep_days):
+    cutoff = utcnow() - dt.timedelta(days=float(keep_days))
+    sdir = os.path.join(home(), "sessions")
+    try:
+        names = os.listdir(sdir)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        st = _read_json(os.path.join(sdir, name))
+        t = parse_iso(st.get("updated_at"))
+        if st.get("status") != "on" and t and t < cutoff:
+            for p in (os.path.join(sdir, name), os.path.join(home(), "logs", name[:-5] + ".jsonl"),
+                      os.path.join(home(), "logs", name[:-5] + ".jsonl.1")):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    cdir = os.path.join(home(), "claims")
+    try:
+        claims = os.listdir(cdir)
+    except OSError:
+        claims = []
+    for name in claims:
+        t = parse_iso(_read_json(os.path.join(cdir, name)).get("at"))
+        if t and t < cutoff:
+            try:
+                os.unlink(os.path.join(cdir, name))
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- reading the chat and its queue
+def scan_transcript(path, since=None, tail_bytes=8_000_000):
+    """From the transcript's tail: ctx = context tokens of the last main-thread request (None when unknown, e.g. right
+    after a compaction), last = time of that reply, error_after = an API-error entry is newer than that reply,
+    ok_since = successful tool results newer than `since`."""
+    out = {"ctx": None, "last": None, "error_after": False, "ok_since": 0}
+    if not path or not os.path.isfile(path):
+        return out
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - tail_bytes))
+            chunk = f.read()
+    except OSError:
+        return out
+    ctx_done = False
+    for raw in reversed(chunk.split(b"\n")):
+        if not raw.strip():
+            continue
+        if not ctx_done and b'"compact_boundary"' in raw:
+            ctx_done = True
+            if since is None:
+                break
+            continue
+        if b'"assistant"' not in raw and b'"tool_result"' not in raw:
+            continue
+        try:
+            d = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if d.get("isSidechain"):
+            continue
+        ts = parse_iso(d.get("timestamp"))
+        msg = d.get("message") or {}
+        kind = d.get("type")
+        if kind == "user" and since is not None and ts and ts > since:
+            content = msg.get("content")
+            if isinstance(content, list):
+                out["ok_since"] += sum(1 for c in content if isinstance(c, dict) and c.get("type") == "tool_result"
+                                       and not c.get("is_error"))
+            continue
+        if kind != "assistant":
+            continue
+        if d.get("isApiErrorMessage"):
+            if not ctx_done:
+                out["error_after"] = True
+            continue
+        if not ctx_done:
+            u = msg.get("usage") or {}
+            n = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
+                                                 "cache_read_input_tokens"))
+            if n:   # a failed request's entry has zero usage and measures nothing
+                out["ctx"], out["last"], ctx_done = n, ts, True
+        if ctx_done and (since is None or (ts and ts <= since)):
+            break
+    return out
+
+
+def last_api_error_text(path, tail_bytes=2_000_000):
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - tail_bytes))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for line in reversed(data.splitlines()):
+        if '"isApiErrorMessage"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not r.get("isApiErrorMessage"):
+            continue
+        c = (r.get("message") or {}).get("content")
+        if isinstance(c, list):
+            return " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict)).strip()
+        return str(c or "").strip()
+    return ""
+
+
+def reset_at(text, now=None):
+    """When a usage-limit message says the limit resets ('resets Dec 14, 3am (America/Los_Angeles)'), or None."""
+    m = RESET_RE.search(text or "")
+    if not m:
+        return None
+    now = now or utcnow()
+    tz = None
+    if m.group("tz"):
+        tz, _ = _zone(m.group("tz"))
+    loc = now.astimezone(tz) if tz else now.astimezone()
+    h = int(m.group("h")) % 12 + (12 if m.group("ap").lower() == "pm" else 0)
+    try:
+        if m.group("mon"):
+            cand = loc.replace(month=_MON[m.group("mon").lower()[:3]], day=int(m.group("day")), hour=h,
+                               minute=int(m.group("mi") or 0), second=0, microsecond=0)
+            if cand < loc - dt.timedelta(days=1):
+                cand = cand.replace(year=cand.year + 1)
+        else:
+            cand = loc.replace(hour=h, minute=int(m.group("mi") or 0), second=0, microsecond=0)
+            if cand <= loc:
+                cand += dt.timedelta(days=1)
+    except ValueError:
+        return None
+    return cand.astimezone(dt.timezone.utc)
+
+
+def parse_next(path):
+    """The '## NEXT' block of a queue file: {'status', 'ready', 'taken', 'prompt'} (prompt resolved to a path)."""
+    out = {"status": None, "ready": False, "taken": False, "prompt": None}
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError, TypeError):
+        return out
+    start = next((i for i, l in enumerate(lines) if re.match(r"^#{2,3}\s+(?:NEXT|Следующ)", l, re.I)), None)
+    if start is None:
+        return out
+    base = os.path.dirname(os.path.abspath(path))
+    for l in lines[start + 1:start + 40]:
+        if re.match(r"^#{1,3}\s", l):
+            break
+        m = re.match(r"^[\s*_>-]*(?:Status|Статус)[\s*_]*:[\s*_]*(.*)$", l, re.I)
+        if m and out["status"] is None:
+            out["status"] = m.group(1).strip()
+            out["ready"] = bool(re.match(r"READY\b", out["status"], re.I))
+            out["taken"] = bool(re.match(r"TAKEN\b", out["status"], re.I))
+            continue
+        m = re.match(r"^[\s*_>-]*(?:Prompt|Промп?т)[\s*_]*:[\s*_]*(.*)$", l, re.I)
+        if m and out["prompt"] is None:
+            rest = m.group(1).strip()
+            q = re.search(r"`([^`]+)`", rest)
+            cand = q.group(1).strip() if q else re.split(r"\s+[-—]\s+", rest)[0].strip().strip("*_\"'")
+            if cand:
+                p = os.path.expanduser(cand)
+                p = p if os.path.isabs(p) else os.path.join(base, p)
+                if q or os.path.isfile(p):
+                    out["prompt"] = os.path.normpath(p)
+    return out
+
+
+def tail_lines(msg, n=5):
+    """The last n non-empty lines: the DONE / BLOCKED markers count only at the end of a reply, never in a quote."""
+    lines = [l for l in (msg or "").splitlines() if l.strip()]
+    return "\n".join(lines[-n:])
+
+
+def is_handoff(msg):
+    m = (msg or "").lstrip()
+    return m.startswith("#") and "▶" in m
+
+
+def handoff_need(msg):
+    """What a handoff answer asks of the user ('' when nothing). The LAST label decides; an empty label is followed by
+    the request on the next lines (a multi-line block)."""
+    lines = (msg or "").splitlines()
+    idx = None
+    for i, l in enumerate(lines):
+        if NEED_LABEL.match(l):
+            idx = i
+    if idx is None:
+        return ""
+    rest = NEED_LABEL.match(lines[idx]).group(1).strip().strip("*_").strip()
+    if not rest:
+        rest = next((l.strip() for l in lines[idx + 1:] if l.strip()), "")
+    return "" if (not rest or NOTHING.match(rest)) else rest
+
+
+def append_text(cfg):
+    path = cfg.get("append_file")
+    if not path:
+        return ""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    m = re.search(r"```text\n(.*?)\n```", text, re.S)
+    return (m.group(1) if m else text).strip()[:6000]
+
+
+# ---------------------------------------------------------------- state helpers
+def is_on(st, now=None):
+    if not st or st.get("status") != "on":
+        return False
+    until = parse_iso(st.get("until"))
+    return not until or (now or utcnow()) < until
+
+
+def project_dir_of(inp, st=None):
+    return ((st or {}).get("project_dir") or os.environ.get("CLAUDE_PROJECT_DIR") or (inp or {}).get("cwd")
+            or os.getcwd())
+
+
+def note_model(st, inp):
+    cw = inp.get("context_window")
+    if isinstance(cw, dict):
+        size = cw.get("context_window_size")
+        if isinstance(size, (int, float)) and size > 0:
+            st["context_window"] = int(size)
+    m = inp.get("model")
+    if isinstance(m, dict):
+        m = m.get("id") or m.get("display_name")
+    if isinstance(m, str) and m:
+        st["model"] = m
+    if inp.get("transcript_path"):
+        st["transcript_path"] = inp.get("transcript_path")
+
+
+def arm(sid, cfg, until, kind, goal="", queue=None, max_turns=None, compact_gate=None, source="cli",
+        project_dir=None, transcript_path=None):
+    now = utcnow()
+    st = load_state(sid)
+    keep = {k: st[k] for k in ("context_window", "model", "transcript_path") if k in st}
+    st = {"session_id": sid, "status": "on", "armed_at": iso(now), "until": iso(until), "until_kind": kind,
+          "goal": (goal or "").strip()[:500] or None, "queue": queue if queue is not None else cfg.get("queue"),
+          "queue_path": None, "queue_resolved": False, "max_turns": int(max_turns or cfg["max_turns"]), "turns": 0,
+          "no_progress": 0, "errors_in_row": 0, "wrapup_sent": False, "boundary_at": iso(now), "dispatched": [],
+          "source": source, "project_dir": project_dir, "compact_gate": compact_gate, "defers": 0}
+    st.update(keep)
+    if transcript_path:
+        st["transcript_path"] = transcript_path
+    if st["queue"] not in (None, "", "auto"):
+        st["queue_path"], st["queue_resolved"] = st["queue"], True
+    else:
+        resolve_queue(st, transcript_path)
+    save_state(st)
+    log(sid, "on", until=st["until"], kind=kind, goal=st["goal"], queue=st.get("queue_path"), source=source)
+    prune(cfg["keep_days"])
+    return st
+
+
+def resolve_queue(st, transcript_path=None):
+    """Queue mode only when a queue was named, or - with no goal given - a NOW.md whose NEXT is READY or TAKEN is found
+    in the project folder or in the chat's auto-memory folder (next to the transcript). Until one is found, every turn
+    end looks again: a queue the model writes during the run is picked up."""
+    if st.get("queue_resolved"):
+        return st.get("queue_path")
+    if st.get("queue") != "auto" or st.get("goal"):
+        st["queue_resolved"] = True
+        return None
+    cands = []
+    if st.get("project_dir"):
+        cands.append(os.path.join(st["project_dir"], "NOW.md"))
+    tp = transcript_path or st.get("transcript_path")
+    if tp:
+        cands.append(os.path.join(os.path.dirname(tp), "memory", "NOW.md"))
+    for cand in cands:
+        nxt = parse_next(cand)
+        if nxt["ready"] or nxt["taken"]:
+            st["queue_path"] = cand
+            st["queue_resolved"] = True
+            break
+    return st.get("queue_path")
+
+
+def claim(prompt_path, sid):
+    """One chat per queued prompt: (True, None) or (False, the other chat's id)."""
+    key = hashlib.sha1(os.path.normcase(os.path.abspath(prompt_path)).encode("utf-8")).hexdigest()[:20]
+    path = os.path.join(home(), "claims", key + ".json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rec = {"session_id": sid, "prompt": prompt_path, "at": iso(utcnow())}
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        return True, None
+    except FileExistsError:
+        other = _read_json(path).get("session_id")
+        if other and other != sid and is_on(load_state(other)):
+            return False, other
+        _write_json(path, rec)
+        return True, None
+
+
+def run_notify(cfg, st, status, reason):
+    cmd = cfg.get("notify_command")
+    if not cmd:
+        return
+    env = dict(os.environ, AUTOPILOT_STATUS=status, AUTOPILOT_REASON=reason,
+               AUTOPILOT_SESSION=str(st.get("session_id") or ""), AUTOPILOT_PROJECT=str(st.get("project_dir") or ""))
+    kw = {"creationflags": 0x00000008} if os.name == "nt" else {"start_new_session": True}
+    try:
+        subprocess.Popen(cmd, shell=True, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **kw)
+    except Exception:
+        log_error("notify_command")
+
+
+def finish(st, cfg, status, reason, resume=False, quiet=False, notify=True):
+    """Turn the autopilot off in this chat. status: off | done | blocked | paused."""
+    st["status"] = status
+    st["stopped_at"] = iso(utcnow())
+    st["stop_reason"] = reason
+    st["resume_on_prompt"] = bool(resume)
+    st["off_notified"] = False
+    st.pop("limit_since", None)
+    save_state(st)
+    log(st.get("session_id"), status, reason=reason, resume_on_prompt=bool(resume) or None)
+    if notify and status != "paused":
+        run_notify(cfg, st, status, reason)
+    if not quiet:
+        word = {"done": "finished", "blocked": "stopped - it needs you", "paused": "paused"}.get(status, "off")
+        emit_json({"systemMessage": "Autopilot %s in this chat: %s" % (word, reason)})
+    return 0
+
+
+def emit_json(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True))
+    sys.stdout.flush()
+
+
+def emit_text(text):
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.flush()
+
+
+def context(event, text, **extra):
+    obj = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    obj.update(extra)
+    emit_json(obj)
+    return 0
+
+
+# ---------------------------------------------------------------- messages
+def next_step(st):
+    q = st.get("queue_path")
+    if q:
+        nxt = parse_next(q)
+        if nxt["ready"] or nxt["taken"]:
+            return "the queue %s - NEXT is %s: `%s`" % (q, nxt["status"], nxt["prompt"])
+        return "the queue %s (NEXT: %s)" % (q, nxt["status"] or "none")
+    if st.get("goal"):
+        return "the task: %s" % st["goal"]
+    return "the work in progress"
+
+
+def continuation(st, cfg, kind, now, prompt=None):
+    until = parse_iso(st.get("until"))
+    parts = []
+    if cfg.get("continue_prefix"):
+        parts.append(str(cfg["continue_prefix"]).strip())
+    parts.append("AUTOPILOT (plugin `autopilot`, Stop hook): the user is away; this chat keeps working on its own until "
+                 "%s. Continuation %d of at most %d." % (local_label(until, now), st["turns"], st["max_turns"]))
+    if kind == "next":
+        parts.append("The queue's NEXT is READY: `%s`. Read that prompt WHOLE and do it. Mark NEXT as TAKEN while you "
+                     "work; when it is done, write the next prompt into NEXT as READY, or `Status: NONE` when nothing is "
+                     "left." % prompt)
+    elif kind == "wrapup":
+        parts.append("The deadline has passed. Do not start anything new: bring the work to a safe stopping point, write "
+                     "a short summary of what is done and what is left%s, and end your reply with the line "
+                     "`AUTOPILOT: DONE`." % (" (and update the queue file)" if st.get("queue_path") else ""))
+    else:
+        parts.append("Continue %s. If it is finished, end your reply with the line `AUTOPILOT: DONE`." % next_step(st))
+    if kind != "wrapup":
+        parts.append(RULES)
+        left = (until - now).total_seconds() if until else None
+        if left is not None and left <= float(cfg["wrapup_minutes"]) * 60:
+            parts.append("Less than %s is left: aim for a safe stopping point." % span(left))
+    extra = append_text(cfg)
+    if extra:
+        parts.append(extra)
+    return "\n\n".join(parts)
+
+
+def status_text(st, now=None):
+    now = now or utcnow()
+    if not st or not st.get("status"):
+        return "Autopilot: never armed in this chat. Arm it: /autopilot <deadline> [task]."
+    until = parse_iso(st.get("until"))
+    sid = str(st.get("session_id") or "")
+    lines = ["Autopilot in this chat (%s): %s" % (sid[:8], st.get("status", "?").upper())]
+    lines.append("  until    %s" % local_label(until, now))
+    lines.append("  turns    %s of %s continuations; no-progress streak %s"
+                 % (st.get("turns", 0), st.get("max_turns", "?"), st.get("no_progress", 0)))
+    lines.append("  works on %s" % next_step(st))
+    if st.get("context_window") or st.get("model"):
+        lines.append("  model    %s, window %s" % (st.get("model") or "?", st.get("context_window") or "?"))
+    if st.get("defers"):
+        lines.append("  compact  deferred %s times since the last turn boundary" % st["defers"])
+    if st.get("stalled_at"):
+        lines.append("  STALLED  waiting for a permission prompt since %s: %s"
+                     % (local_label(parse_iso(st["stalled_at"]), now), st.get("stalled_msg") or ""))
+    if st.get("status") != "on" and st.get("stop_reason"):
+        lines.append("  stopped  %s: %s" % (local_label(parse_iso(st.get("stopped_at")), now), st["stop_reason"]))
+    return "\n".join(lines)
+
+
+def usage_text(cfg):
+    return ("/autopilot <deadline> [task] - arm this chat. Deadline: 11:00 | 11am | \"до 11 утра\" | 3h | \"на 2 часа\" | "
+            "tomorrow 9am | 2026-12-16T11:00-08:00 | forever. Without one: %s hours.\n"
+            "/autopilot status | off | pause | resume | help\n"
+            "It stops at the deadline, when the model writes AUTOPILOT: DONE or AUTOPILOT: BLOCKED, after %s "
+            "continuations, or after %s turns in a row without a successful tool call."
+            % (cfg["default_hours"], cfg["max_turns"], cfg["no_progress_cap"]))
+
+
+# ---------------------------------------------------------------- hooks
+def hook_stop(inp):
+    sid = inp.get("session_id")
+    st = load_state(sid)
+    if st.get("status") != "on":
+        return 0
+    cfg = load_config(project_dir_of(inp, st))
+    now = utcnow()
+    note_model(st, inp)
+    st.pop("stalled_at", None)
+    if inp.get("background_tasks") or inp.get("session_crons"):
+        save_state(st)
+        log(sid, "stop-allow", why="background work or a scheduled wakeup will resume the chat")
+        return 0
+    st["errors_in_row"] = 0
+    st.pop("limit_since", None)
+    msg = inp.get("last_assistant_message") or ""
+    end = tail_lines(msg)
+    if MARK_DONE.search(end):
+        return finish(st, cfg, "done", "the model reported AUTOPILOT: DONE")
+    b = MARK_BLOCKED.search(end)
+    if b:
+        return finish(st, cfg, "blocked", (b.group(1).strip() or "no reason given")[:300])
+    if is_handoff(msg):
+        need = handoff_need(msg)
+        if need:
+            return finish(st, cfg, "blocked", "the final answer asks the user: %s" % need[:300])
+        if NO_NEXT.search(msg):
+            return finish(st, cfg, "done", "the final answer says there is no next prompt")
+    until = parse_iso(st.get("until"))
+    if until and now >= until:
+        if cfg["wrapup"] and not st.get("wrapup_sent"):
+            st["wrapup_sent"] = True
+            return _continue(st, cfg, "wrapup", now)
+        return finish(st, cfg, "off", "deadline reached (%s)" % local_label(until, now))
+    if int(st.get("turns", 0)) >= int(st.get("max_turns") or cfg["max_turns"]):
+        return finish(st, cfg, "off", "all %s continuations used" % st.get("max_turns"))
+    since = parse_iso(st.get("last_continue_at"))
+    user_at = parse_iso(st.get("last_user_at"))
+    if since and not (user_at and user_at > since):
+        ok = scan_transcript(inp.get("transcript_path"), since=since)["ok_since"]
+        st["no_progress"] = 0 if ok else int(st.get("no_progress", 0)) + 1
+        if st["no_progress"] >= int(cfg["no_progress_cap"]):
+            return finish(st, cfg, "off", "%d continued turns in a row without a successful tool call"
+                          % st["no_progress"])
+    queue = resolve_queue(st, inp.get("transcript_path"))
+    if queue:
+        nxt = parse_next(queue)
+        if nxt["ready"]:
+            p = nxt["prompt"]
+            if not p:
+                return finish(st, cfg, "off", "the queue's NEXT is READY but names no prompt file")
+            if not os.path.isfile(p):
+                return finish(st, cfg, "off", "the queue's NEXT prompt file is missing: %s" % p)
+            if p in st.get("dispatched", []):
+                return finish(st, cfg, "off", "the queue's NEXT still names a prompt this chat already started: %s "
+                                              "(mark it TAKEN while working, write the next one when done)" % p)
+            ok, other = claim(p, sid)
+            if not ok:
+                return finish(st, cfg, "off", "the queue's NEXT prompt is already being worked on in chat %s"
+                              % str(other)[:8])
+            st["dispatched"] = (st.get("dispatched") or [])[-199:] + [p]
+            return _continue(st, cfg, "next", now, prompt=p)
+        if not nxt["taken"]:
+            return finish(st, cfg, "done", "the queue is empty (NEXT: %s)" % (nxt["status"] or "no NEXT block"))
+    return _continue(st, cfg, "continue", now)
+
+
+def _continue(st, cfg, kind, now, prompt=None):
+    st["turns"] = int(st.get("turns", 0)) + 1
+    st["last_continue_at"] = iso(now)
+    st["boundary_at"] = iso(now)
+    st["defers"] = 0
+    save_state(st)
+    log(st.get("session_id"), "continue", kind=kind, n=st["turns"], prompt=prompt)
+    emit_json({"decision": "block", "reason": continuation(st, cfg, kind, now, prompt)})
+    return 0
+
+
+def hook_precompact(inp):
+    sid = inp.get("session_id")
+    st = load_state(sid)
+    now = utcnow()
+    if not is_on(st, now) or inp.get("agent_id"):
+        return 0          # never time a chat without the autopilot, nor a sub-agent's own compaction
+    cfg = load_config(project_dir_of(inp, st))
+    trigger = str(inp.get("trigger") or "auto").lower()
+    if trigger == "manual":
+        return _gate_allow(st, "manual", None)
+    if not cfg["compact_gate"] or st.get("compact_gate") is False:
+        return _gate_allow(st, "gate-off", None)
+    info = scan_transcript(inp.get("transcript_path"))
+    ctx, last = info["ctx"], info["last"]
+    if info["error_after"]:
+        return _gate_allow(st, "after-api-error", ctx)   # likely a recovery compaction: blocking it fails the request
+    window = int(st.get("context_window") or cfg["assumed_window"])
+    ceiling = min(int(cfg["ceiling_tokens"]), int(window * float(cfg["ceiling_ratio"])))
+    b = parse_iso(st.get("boundary_at"))
+    if b and last and last > b + dt.timedelta(seconds=1):
+        st["boundary_at"], b = None, None    # the model has replied since: this compaction would land mid-turn
+    if b and (now - b).total_seconds() <= float(cfg["boundary_minutes"]) * 60:
+        st["boundary_at"] = None
+        return _gate_allow(st, "boundary", ctx)
+    if last and (now - last).total_seconds() >= float(cfg["idle_minutes"]) * 60:
+        return _gate_allow(st, "idle", ctx)
+    if ctx is None:
+        return _gate_allow(st, "size-unknown", ctx)
+    if ctx >= ceiling:
+        return _gate_allow(st, "ceiling", ctx)
+    st["defers"] = int(st.get("defers", 0)) + 1
+    save_state(st)
+    if st["defers"] == 1 or st["defers"] % 100 == 0:
+        log(sid, "defer", ctx=ctx, ceiling=ceiling, n=st["defers"])
+    emit_json({"decision": "block",
+               "reason": "autopilot: compaction deferred to the next turn boundary (context %dK; it runs anyway at "
+                         "%dK)" % (ctx // 1000, ceiling // 1000)})
+    return 0
+
+
+def _gate_allow(st, why, ctx):
+    st["last_compact"] = why
+    st["defers"] = 0
+    save_state(st)
+    log(st.get("session_id"), "compact", why=why, ctx=ctx)
+    until = parse_iso(st.get("until"))
+    emit_text("AUTOPILOT is ON in this chat until %s; this compaction: %s. Keep in the summary, verbatim, the line "
+              "\"AUTOPILOT ON until %s - after compaction continue without waiting for the user\", and what it works "
+              "on: %s. Keep the FULL state of the task in progress: its exact next step, files edited, commands and "
+              "test results, git branch and whether it is pushed.\n"
+              % (local_label(until), why, iso(until), next_step(st)))
+    return 0
+
+
+def hook_sessionstart(inp):
+    sid = inp.get("session_id")
+    st = load_state(sid)
+    if not st.get("status"):
+        return 0
+    now = utcnow()
+    if is_on(st, now):
+        why = st.get("last_compact") or ""
+        if inp.get("source") == "compact":
+            if why == "boundary":
+                what = "This compaction ran at a turn boundary: go on with %s." % next_step(st)
+            elif why == "manual":
+                what = "The user ran /compact: follow their next message; the autopilot carries on after it."
+            else:
+                what = "This compaction ran inside a turn (%s): continue %s from the summary." % (why or "auto",
+                                                                                                    next_step(st))
+        else:
+            what = "This chat was resumed with the autopilot on: it continues %s." % next_step(st)
+        return context("SessionStart", "AUTOPILOT is ON in this chat until %s (continuation %s of %s). %s %s"
+                       % (local_label(parse_iso(st.get("until")), now), st.get("turns", 0), st.get("max_turns"),
+                          what, RULES))
+    stopped = parse_iso(st.get("stopped_at"))
+    if stopped and (now - stopped).total_seconds() < 48 * 3600:
+        return context("SessionStart", "AUTOPILOT is %s in this chat since %s: %s. A summary that says it is on is out "
+                                       "of date: nothing continues this chat by itself.%s"
+                       % (str(st.get("status")).upper(), local_label(stopped, now), st.get("stop_reason") or "?",
+                          " The user's next message turns it back on." if st.get("resume_on_prompt") else ""))
+    return 0
+
+
+def hook_stopfailure(inp, sleep=time.sleep):
+    sid = inp.get("session_id")
+    st = load_state(sid)
+    now = utcnow()
+    if not is_on(st, now):
+        return 0
+    cfg = load_config(project_dir_of(inp, st))
+    err = str(inp.get("error") or "unknown")
+    if inp.get("agent_id"):
+        log(sid, "subagent-error", error=err, agent=inp.get("agent_id"))   # the parent decides about its sub-agents
+        return 0
+    if err in FATAL_ERRORS:
+        return finish(st, cfg, "off", "API error %s needs the user" % err, quiet=True)
+    text = " ".join(str(inp.get(k) or "") for k in ("error_details", "error_message", "message")).strip()
+    tp = inp.get("transcript_path")
+    if not LIMIT_TEXT.search(text):
+        text = last_api_error_text(tp) or text
+    max_wait = int(cfg["max_wait_seconds"])
+    if err == "rate_limit" and LIMIT_TEXT.search(text):
+        since = parse_iso(st.get("limit_since")) or now
+        st["limit_since"] = iso(since)
+        reset = reset_at(text, now)
+        until = parse_iso(st.get("until"))
+        poll = float(cfg["limit_poll_hours"]) * 3600
+        if reset and (reset - now).total_seconds() > 0:
+            left = (reset - now).total_seconds()
+            if left > poll or (until and reset >= until):
+                return finish(st, cfg, "off", "usage limit until %s, %s; the user's next message turns the autopilot "
+                                              "back on" % (local_label(reset, now), "after the deadline" if until and
+                                                           reset >= until else "too far to wait"),
+                              resume=True, quiet=True)
+            wait = int(min(max_wait, max(60, left + 90)))
+        elif (now - since).total_seconds() < poll:
+            wait = max_wait
+        else:
+            return finish(st, cfg, "off", "usage limit for %s h (%s); the user's next message turns the autopilot "
+                                          "back on" % (cfg["limit_poll_hours"], text[:120]), resume=True, quiet=True)
+        save_state(st)
+        log(sid, "limit-wait", wait_s=wait, reset=iso(reset), text=text[:160])
+        sleep(wait)
+        if not _still_wanted(sid, now, tp):
+            return 0
+        sys.stderr.write("AUTOPILOT: the last turn hit a usage limit (%s); waited %d s. The user is away: continue the "
+                         "interrupted work from where it stopped.\n" % (text[:160], wait))
+        log(sid, "rewake", limit=True)
+        return 2
+    n = int(st.get("errors_in_row", 0)) + 1
+    if n > int(cfg["error_cap"]):
+        return finish(st, cfg, "off", "%d API errors in a row (last: %s); the user's next message turns the autopilot "
+                                      "back on" % (n - 1, err), resume=True, quiet=True)
+    st["errors_in_row"] = n
+    save_state(st)
+    wait = int(min(max_wait, 900, random.uniform(60, 150) * (2 ** (n - 1))))
+    log(sid, "error-wait", error=err, n=n, wait_s=wait)
+    sleep(wait)
+    if not _still_wanted(sid, now, tp):
+        return 0
+    sys.stderr.write("AUTOPILOT: the last turn ended on an API error (%s); waited %d s (attempt %d of %d). The user is "
+                     "away: continue the interrupted work from where it stopped.\n" % (err, wait, n, cfg["error_cap"]))
+    log(sid, "rewake", error=err, n=n)
+    return 2
+
+
+def _still_wanted(sid, failed_at, transcript_path):
+    st = load_state(sid)
+    if not is_on(st):
+        return False
+    user_at = parse_iso(st.get("last_user_at"))
+    if user_at and user_at > failed_at:
+        return False          # the user is back
+    last = scan_transcript(transcript_path)["last"]
+    return not (last and last > failed_at)   # something else (e.g. auto-continue) already resumed the chat
+
+
+def hook_prompt(inp):
+    sid = inp.get("session_id")
+    p = str(inp.get("prompt") or "")
+    m = SLASH.match(p)
+    if m:
+        return slash(sid, m.group(1), inp)
+    st = load_state(sid)
+    now = utcnow()
+    head = p[:300]
+    if not st.get("status"):
+        if MENTION.search(head):
+            return context("UserPromptSubmit", "The user's message mentions the autopilot, which is OFF in this chat. If "
+                                               "they ask to turn it on, use the `autopilot` skill.")
+        return 0
+    cfg = load_config(project_dir_of(inp, st))
+    if st.get("status") == "on":
+        st["last_user_at"] = iso(now)
+        st["boundary_at"] = iso(now)
+        st["no_progress"] = 0
+        st.pop("stalled_at", None)
+        if not is_on(st, now):
+            finish(st, cfg, "off", "deadline reached (%s) - the user is back" % local_label(parse_iso(st.get("until")),
+                                                                                           now), quiet=True)
+            st["off_notified"] = True
+            save_state(st)
+            return context("UserPromptSubmit", "AUTOPILOT has reached its deadline and is now OFF in this chat. "
+                                               "Answer this message normally.")
+        if STOP_PHRASE.search(head):
+            finish(st, cfg, "off", "the user's message: %s" % " ".join(p.split())[:80], quiet=True, notify=False)
+            st["off_notified"] = True
+            save_state(st)
+            return context("UserPromptSubmit", "AUTOPILOT is now OFF in this chat (the user's words). Answer this "
+                                               "message; nothing will continue the chat by itself.",
+                           systemMessage="Autopilot OFF in this chat (your message). /autopilot resume turns it back "
+                                         "on until the same deadline.")
+        save_state(st)
+        return 0
+    if st.get("resume_on_prompt") and not STOP_PHRASE.search(head):
+        until = parse_iso(st.get("until"))
+        if until and now < until:
+            st.update({"status": "on", "resume_on_prompt": False, "errors_in_row": 0, "last_user_at": iso(now),
+                       "boundary_at": iso(now), "no_progress": 0})
+            st.pop("limit_since", None)
+            save_state(st)
+            log(sid, "resume", why="the user's message after an API-error stop")
+            return context("UserPromptSubmit", "AUTOPILOT is ON again in this chat (it had stopped on API errors or a "
+                                               "usage limit, not by the user's choice) until %s. Answer this message; "
+                                               "after it the chat continues on its own." % local_label(until, now))
+    if not st.get("off_notified") and st.get("stopped_at"):
+        st["off_notified"] = True
+        save_state(st)
+        return context("UserPromptSubmit", "AUTOPILOT is %s in this chat since %s: %s. A summary that says it is on is "
+                                           "out of date. The user can turn it on with /autopilot <deadline> [task]."
+                       % (str(st.get("status")).upper(), local_label(parse_iso(st.get("stopped_at")), now),
+                          st.get("stop_reason") or "?"))
+    return 0
+
+
+def _block(text):
+    emit_json({"decision": "block", "reason": text})
+    return 0
+
+
+def slash(sid, args, inp):
+    words = args.split()
+    first = words[0].lower() if words else ""
+    st = load_state(sid)
+    pdir = project_dir_of(inp, st)
+    cfg = load_config(pdir)
+    now = utcnow()
+    if first in HELP_CMDS:
+        return _block(usage_text(cfg))
+    if first in STATUS_CMDS or (not words and is_on(st, now)):
+        return _block(status_text(st, now))
+    if first in OFF_CMDS:
+        if st.get("status"):
+            finish(st, cfg, "off", "/autopilot off", quiet=True, notify=False)
+        return _block("Autopilot OFF in this chat.")
+    if first in PAUSE_CMDS:
+        if not is_on(st, now):
+            return _block("Autopilot is not on in this chat.\n" + status_text(st, now))
+        finish(st, cfg, "paused", "/autopilot pause", quiet=True)
+        return _block("Autopilot PAUSED in this chat. /autopilot resume turns it back on.")
+    if first in RESUME_CMDS:
+        until = parse_iso(st.get("until"))
+        if not st.get("status") or not until or now >= until:
+            return _block("Nothing to resume: arm it with /autopilot <deadline> [task].")
+        st.update({"status": "on", "resume_on_prompt": False, "errors_in_row": 0, "boundary_at": iso(now),
+                   "no_progress": 0, "last_user_at": iso(now)})
+        save_state(st)
+        log(sid, "resume", why="/autopilot resume")
+        return _block("Autopilot ON again in this chat until %s." % local_label(until, now))
+    until, kind, task, err = split_when_task(words, cfg, now)
+    if err:
+        return _block("Autopilot: %s.\n%s" % (err, usage_text(cfg)))
+    st = arm(sid, cfg, until, kind, goal=task, source="slash", project_dir=pdir,
+             transcript_path=inp.get("transcript_path"))
+    st["last_user_at"] = iso(now)
+    save_state(st)
+    line = "Autopilot ON in this chat until %s; at most %s continuations." % (local_label(until, now), st["max_turns"])
+    if st.get("queue_path"):
+        line += " Queue: %s." % st["queue_path"]
+    if not task:
+        return _block(line + " Now send the task (or \"continue\"): the chat keeps working until it is done or the "
+                             "deadline.")
+    return context("UserPromptSubmit",
+                   "AUTOPILOT is ON in this chat until %s - the plugin's hook armed it from the user's /autopilot "
+                   "command, so do not run the autopilot CLI again. The task: %s. %s" % (local_label(until, now), task,
+                                                                                        RULES),
+                   systemMessage=line)
+
+
+def hook_notification(inp):
+    sid = inp.get("session_id")
+    st = load_state(sid)
+    if not is_on(st):
+        return 0
+    kind = str(inp.get("notification_type") or "")
+    text = str(inp.get("message") or "")
+    if kind == "permission_prompt" or "permission" in text.lower():
+        first = not st.get("stalled_at")
+        st["stalled_at"] = iso(utcnow())
+        st["stalled_msg"] = text[:200]
+        save_state(st)
+        log(sid, "stalled", message=text[:200])
+        if first:
+            run_notify(load_config(project_dir_of(inp, st)), st, "stalled", "waiting for a permission prompt: %s"
+                       % text[:160])
+    return 0
+
+
+HOOKS = {"stop": hook_stop, "precompact": hook_precompact, "sessionstart": hook_sessionstart,
+         "stopfailure": hook_stopfailure, "prompt": hook_prompt, "notification": hook_notification}
+
+
+def run_hook(event):
+    raw = sys.stdin.buffer.read()
+    try:
+        inp = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except ValueError:
+        inp = {}
+    if not isinstance(inp, dict) or not inp.get("session_id"):
+        return 0
+    fn = HOOKS[event]
+    try:
+        if event == "stopfailure" and os.environ.get("AUTOPILOT_NO_SLEEP"):
+            return fn(inp, sleep=lambda s: None)
+        return fn(inp)
+    except Exception:
+        log_error("hook " + event)
+        return 0
+
+
+# ---------------------------------------------------------------- command line
+def _session(args):
+    sid = getattr(args, "session", None) or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sid:
+        sys.stderr.write("autopilot: which chat? Run this from a Claude Code chat (its Bash tool sets "
+                         "CLAUDE_CODE_SESSION_ID) or pass --session <id>.\n")
+        return None
+    if not os.path.isfile(state_path(sid)) and len(sid) < 36:
+        sdir = os.path.join(home(), "sessions")
+        try:
+            hits = [n[:-5] for n in os.listdir(sdir) if n.startswith(_safe(sid)) and n.endswith(".json")]
+        except OSError:
+            hits = []
+        if len(hits) == 1:
+            return hits[0]
+    return sid
+
+
+def cmd_on(args):
+    sid = _session(args)
+    if not sid:
+        return 2
+    pdir = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    cfg = load_config(pdir)
+    now = utcnow()
+    when = args.until or args.duration or " ".join(args.when or [])
+    if args.duration and not re.match(r"^\s*(?:for|in|на|через)\b", args.duration, re.I):
+        when = "for " + args.duration
+    if when:
+        until, kind, err = parse_when(when, now, cfg["forever_hours"], cfg["max_days"])
+        if err:
+            sys.stderr.write("autopilot: %s.\n" % err)
+            return 2
+    else:
+        until, kind = now + dt.timedelta(hours=float(cfg["default_hours"])), "default"
+    queue = None
+    if args.queue:
+        queue = os.path.abspath(os.path.expanduser(args.queue))
+        if not os.path.isfile(queue):
+            sys.stderr.write("autopilot: no queue file at %s.\n" % queue)
+            return 2
+    st = arm(sid, cfg, until, kind, goal=args.goal or "", queue=queue, max_turns=args.max_turns,
+             compact_gate=False if args.no_compact_gate else None, source="cli", project_dir=pdir)
+    print("Autopilot ON in this chat (%s) until %s; at most %s continuations.%s"
+          % (sid[:8], local_label(until, now), st["max_turns"],
+             (" Queue: %s." % st["queue_path"]) if st.get("queue_path") else ""))
+    print("It stops at the deadline, on AUTOPILOT: DONE or AUTOPILOT: BLOCKED in a reply, or after %s turns in a row "
+          "without a successful tool call. Off: autopilot off" % cfg["no_progress_cap"])
+    return 0
+
+
+def cmd_simple(args):
+    sid = _session(args)
+    if not sid:
+        return 2
+    st = load_state(sid)
+    cfg = load_config(st.get("project_dir") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    now = utcnow()
+    if args.cmd == "status":
+        if args.json:
+            print(json.dumps(st, ensure_ascii=False, indent=1))
+        else:
+            print(status_text(st, now))
+        return 0
+    if not st.get("status"):
+        print("Autopilot was never armed in this chat.")
+        return 0
+    if args.cmd == "off":
+        finish(st, cfg, "off", "autopilot off (command line)", quiet=True, notify=False)
+        print("Autopilot OFF in this chat (%s)." % sid[:8])
+    elif args.cmd == "pause":
+        if not is_on(st, now):
+            print("Autopilot is not on in this chat.")
+            return 1
+        finish(st, cfg, "paused", "autopilot pause (command line)", quiet=True)
+        print("Autopilot PAUSED in this chat. autopilot resume turns it back on.")
+    elif args.cmd == "resume":
+        until = parse_iso(st.get("until"))
+        if not until or now >= until:
+            print("Nothing to resume: the deadline has passed. Arm again: autopilot on <deadline>")
+            return 1
+        st.update({"status": "on", "resume_on_prompt": False, "errors_in_row": 0, "boundary_at": iso(now),
+                   "no_progress": 0})
+        save_state(st)
+        log(sid, "resume", why="command line")
+        print("Autopilot ON again in this chat until %s." % local_label(until, now))
+    return 0
+
+
+def cmd_list(args):
+    sdir = os.path.join(home(), "sessions")
+    try:
+        names = sorted(os.listdir(sdir))
+    except OSError:
+        names = []
+    now = utcnow()
+    rows = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        st = _read_json(os.path.join(sdir, name))
+        if not st or (not args.all and st.get("status") != "on"):
+            continue
+        rows.append("%-8s %s  until %s  turns %s/%s  %s%s"
+                    % (st.get("status"), str(st.get("session_id"))[:8], local_label(parse_iso(st.get("until")), now),
+                       st.get("turns", 0), st.get("max_turns", "?"), st.get("project_dir") or "-",
+                       ("  goal: " + st["goal"][:60]) if st.get("goal") else ""))
+    print("\n".join(rows) if rows else "No chat has the autopilot on." + ("" if args.all else " (--all lists finished ones)"))
+    return 0
+
+
+def cmd_log(args):
+    sid = _session(args)
+    if not sid:
+        return 2
+    path = os.path.join(home(), "logs", _safe(sid) + ".jsonl")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        print("No log for this chat yet.")
+        return 0
+    sys.stdout.write("".join(lines[-args.n:]))
+    return 0
+
+
+def _settings_files(cwd):
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    return [os.path.join(base, "settings.json"), os.path.join(base, "settings.local.json"),
+            os.path.join(cwd, ".claude", "settings.json"), os.path.join(cwd, ".claude", "settings.local.json")]
+
+
+def cmd_doctor(args):
+    cwd = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    warns, lines = 0, []
+
+    def ok(msg):
+        lines.append("OK    " + msg)
+
+    def warn(msg):
+        nonlocal warns
+        warns += 1
+        lines.append("WARN  " + msg)
+
+    ok("Python %s at %s" % (sys.version.split()[0], sys.executable))
+    try:
+        os.makedirs(os.path.join(home(), "sessions"), exist_ok=True)
+        probe = os.path.join(home(), ".doctor-probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.unlink(probe)
+        ok("state folder is writable: %s" % home())
+    except OSError as e:
+        warn("state folder is not writable: %s (%s)" % (home(), e))
+    tz, err = _zone("America/New_York")
+    if err:
+        warn("named time zones (PT, MSK, Europe/Berlin) do not work here: %s. Local times and UTC+3 offsets do." % err)
+    else:
+        ok("named time zones work")
+    window, legacy = None, []
+    for path in _settings_files(cwd):
+        data = _read_json(path)
+        if not data:
+            continue
+        if data.get("autoCompactWindow"):
+            window = window or (data["autoCompactWindow"], path)
+        for model, ms in (data.get("modelSettings") or {}).items():
+            if isinstance(ms, dict) and ms.get("autoCompactWindow"):
+                window = window or (ms["autoCompactWindow"], "%s (%s)" % (path, model))
+        blob = json.dumps(data.get("hooks") or {})
+        if "autopilot" in blob and "CLAUDE_PLUGIN_ROOT" not in blob:
+            legacy.append(path)
+    env_window = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    if os.environ.get("DISABLE_AUTO_COMPACT") or os.environ.get("DISABLE_COMPACT"):
+        warn("auto-compaction is disabled in the environment: the autopilot cannot compact between tasks")
+    if env_window:
+        ok("auto-compact window from CLAUDE_CODE_AUTO_COMPACT_WINDOW: %s" % env_window)
+    elif window:
+        ok("auto-compact window %s set in %s" % window)
+    else:
+        lines.append("NOTE  no autoCompactWindow set: on a 1M-context model Claude Code compacts near 400K by default. "
+                     "For compaction between tasks set \"autoCompactWindow\": 250000 (README, 'Compaction').")
+    for path in legacy:
+        warn("%s has its own autopilot hooks besides this plugin: both would run - remove one" % path)
+    sdir = os.path.join(home(), "sessions")
+    try:
+        armed = sum(1 for n in os.listdir(sdir) if n.endswith(".json") and is_on(_read_json(os.path.join(sdir, n))))
+    except OSError:
+        armed = 0
+    ok("chats with the autopilot on: %d" % armed)
+    print("\n".join(lines))
+    print("VERDICT: %s" % ("OK" if not warns else "WARN (%d)" % warns))
+    return 0 if not warns else 1
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="autopilot", description="Keep a Claude Code chat working on its own until a "
+                                "deadline. Every setting is per chat (CLAUDE_CODE_SESSION_ID or --session).")
+    p.add_argument("--version", action="version", version="autopilot " + VERSION)
+    sub = p.add_subparsers(dest="cmd")
+    on = sub.add_parser("on", help="arm this chat", description="Arm this chat until a deadline. Examples: "
+                        "autopilot on 11:00 | autopilot on --until \"tomorrow 9am\" --goal \"finish the migration\" | "
+                        "autopilot on --for 3h | autopilot on forever")
+    on.add_argument("when", nargs="*", help="deadline: 11:00, 11am, 23:30, 3h, 90m, tomorrow 9am, "
+                                            "2026-12-16T11:00-08:00, forever")
+    on.add_argument("--until", help="deadline (same forms)")
+    on.add_argument("--for", dest="duration", help="duration: 3h, 90m, 2h30m")
+    on.add_argument("--goal", help="the task, in a few words (the continuation messages name it)")
+    on.add_argument("--queue", help="a NOW.md-style queue file with a '## NEXT' block")
+    on.add_argument("--max-turns", type=int, help="most continuations for this arming")
+    on.add_argument("--no-compact-gate", action="store_true", help="let Claude Code compact whenever it wants")
+    on.add_argument("--session", help="chat id (default: CLAUDE_CODE_SESSION_ID)")
+    for name, text in (("off", "turn the autopilot off in this chat"), ("pause", "pause it"),
+                       ("resume", "resume a paused or error-stopped autopilot"), ("status", "show this chat's state")):
+        sp = sub.add_parser(name, help=text)
+        sp.add_argument("--session", help="chat id (default: CLAUDE_CODE_SESSION_ID)")
+        if name == "status":
+            sp.add_argument("--json", action="store_true")
+    ls = sub.add_parser("list", help="chats with the autopilot on")
+    ls.add_argument("--all", action="store_true", help="include finished chats")
+    lg = sub.add_parser("log", help="this chat's log")
+    lg.add_argument("--session")
+    lg.add_argument("-n", type=int, default=30)
+    sub.add_parser("doctor", help="check the setup")
+    hk = sub.add_parser("hook", help="internal: run a hook (JSON on stdin)")
+    hk.add_argument("event", choices=sorted(HOOKS))
+    return p
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    args = build_parser().parse_args(argv)
+    if args.cmd == "hook":
+        return run_hook(args.event)
+    if args.cmd == "on":
+        return cmd_on(args)
+    if args.cmd in ("off", "pause", "resume", "status"):
+        return cmd_simple(args)
+    if args.cmd == "list":
+        return cmd_list(args)
+    if args.cmd == "log":
+        return cmd_log(args)
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
+    build_parser().print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
