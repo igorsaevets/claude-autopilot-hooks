@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.3 - 2026-12-16
+
+The plain words people type to stop a run now stop it.
+
+- Stop words: a short message made only of stop words ends the run - "stop", "enough", "that's enough for today",
+  "don't continue", «стоп», «хватит», «не продолжай больше», «на сегодня всё». 1.0.2 needed the word "autopilot", so
+  these did nothing and the run went on. "pause" / «пауза» pauses it. More verbs work with the autopilot named: "quit",
+  "end", "cancel" or "kill the autopilot", "turn the autopilot off", «заверши» / «прекрати автопилот». A task redirect
+  ("stop using tabs", «хватит рефакторить, займись тестами»), "don't stop" and «не останавливайся» keep it running.
+- A description no longer turns it off: «тест: «стоп» выключает автопилот», "'stop' turns the autopilot off". Russian
+  verbs count only as a request (imperative or infinitive), text in single quotes and pasted blocks
+  (`<pasted_content>`) is skipped, and "autopilot off" counts only at the start of a clause.
+- The 300-character window now applies to your own words, after quotes and pasted blocks are removed, so a stop typed
+  after a long paste is seen.
+- Every message you type while the autopilot is on now tells Claude that the chat continues after its answer and names
+  the exact command that turns it off in this chat, so a stop in other words or another language can end the run too.
+- README: Esc interrupts the current reply, not the autopilot; the next message is answered and then continued, unless
+  it asks to stop.
+
 ## 1.0.2 - 2026-12-16
 
 Fixes from an external review of 1.0.1.

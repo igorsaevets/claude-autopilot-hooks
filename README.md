@@ -85,8 +85,8 @@ lists what to fix.
 | `/autopilot tomorrow 9am -- refactor the parser` | `--` separates the deadline from the task. |
 | `/autopilot forever` | Runs until stopped, capped at 24 hours (`forever_hours`). |
 | `/autopilot status` | Deadline, continuations used, what it works on, why it stopped. |
-| `/autopilot pause` / `resume` | Stops continuing for a while, then goes on until the same deadline. "pause the autopilot" in a message pauses it too. |
-| `/autopilot off` | Turns it off in this chat. A message that asks for it, such as "stop the autopilot", does the same. |
+| `/autopilot pause` / `resume` | Stops continuing for a while, then goes on until the same deadline. "pause" or "pause the autopilot" in a message pauses it too. |
+| `/autopilot off` | Turns it off in this chat. A message that asks for it, such as "stop", «стоп» or "stop the autopilot", does the same. |
 | `/autopilot help` | Shows the usage. It never arms anything. |
 
 Deadlines it understands: `11:00`, `23:30`, `11am`, `11 pm`, `noon`, `tomorrow 9am`, `3h`, `90m`, `2h30m`, `for 2
@@ -121,13 +121,19 @@ autopilot off
   errors are retried with a growing pause, up to 4 in a row (`error_cap`). A usage limit is waited out until it
   resets, for up to 6 hours (`limit_poll_hours`). When it gave up because of errors, your next message turns it back on,
   unless that message asks to stop it.
-- **You.** `/autopilot off`, `autopilot off`, or a message that asks for it: "stop the autopilot", "Can you turn off
-  the autopilot?", «выключи автопилот». "pause the autopilot" or «приостанови автопилот» pauses it. A question about
-  it ("how do I stop the autopilot?"), a negation ("never stop the autopilot", «не надо выключать автопилот») and text
-  in quotes, `code` or `>` quotes don't count. The first 300 characters of a message are checked.
+- **You.** `/autopilot off`, `autopilot off`, or a message that asks for it. A short message made only of stop words
+  ends the run: "stop", "enough", "don't continue", "that's enough for today", «стоп», «хватит», «не продолжай
+  больше». So does a request that names the autopilot: "stop the autopilot", "Can you turn off the autopilot?", "quit
+  the autopilot", «выключи автопилот». "pause", «пауза» or "pause the autopilot" pauses it. A task redirect ("stop
+  using tabs", «хватит рефакторить, займись тестами»), a question ("how do I stop the autopilot?"), a negation ("don't
+  stop", «не надо выключать автопилот») and text in quotes, `code`, `>` quotes or a pasted block don't count. In a
+  longer message the first 300 characters are checked. Every message you type while the autopilot is on also tells
+  Claude that the chat will continue after its answer and gives it the command that stops the run, so a stop in other
+  words or another language is Claude's call.
 
-When you type a message while the autopilot is on, Claude answers it and the autopilot carries on afterwards. A turn
-that ends while a background job runs (`run_in_background`, Monitor) is not continued; the job's notification wakes
+When you type a message while the autopilot is on, Claude answers it and the autopilot carries on afterwards, unless
+the message stopped it. Esc interrupts the current reply, not the autopilot: the chat waits for you, and your next
+message is answered and then continued, unless it asks to stop. A turn that ends while a background job runs (`run_in_background`, Monitor) is not continued; the job's notification wakes
 the chat. The markers, the deadline and the continuation budget still count at such a turn end; past the deadline
 the run turns off without a wrap-up turn.
 
@@ -142,7 +148,7 @@ autopilot gets a one-line note to the model that it is off there.
 | `PreCompact` | Lets auto-compaction run at a turn boundary, and postpones it while a turn is in progress, but never past `ceiling_tokens` (460K) or 80% of the model's window. Recovery compaction after an error runs at once (see [Limits](#limits)), and so does compaction after 50 idle minutes. It also tells the summary to keep the autopilot's state. |
 | `SessionStart` | After a compaction or `--resume`, reminds the model that the autopilot is on and what it works on. If it is off, it says so, so a summary that still says "on" is not mistaken for the truth. |
 | `StopFailure` | Waits out a failed turn (API error or usage limit), then wakes the chat to continue. |
-| `UserPromptSubmit` | Handles `/autopilot ...` without spending model tokens, and notices a request such as "stop the autopilot" or "pause the autopilot" in your messages. |
+| `UserPromptSubmit` | Handles `/autopilot ...` without spending model tokens, notices a request such as "stop", "stop the autopilot" or "pause" in your messages, and tells Claude, while the autopilot is on, how to stop it. |
 | `Notification` | Marks the run as stalled when Claude is waiting on a permission prompt, and runs your `notify_command`. |
 
 State lives in `~/.claude/autopilot/` (or `$CLAUDE_CONFIG_DIR/autopilot/`, or `$AUTOPILOT_HOME`): one JSON file per
@@ -342,6 +348,9 @@ hard stops are the deadline, 200 continuations per arming, three turns without p
 - A permission prompt stalls the run (see Permissions).
 - Deadlines are read in English and Russian only. A task can be in any language, but a deadline such as «到早上7点»
   is not recognised: the whole line becomes the task and the default deadline (`default_hours`, 8 h) applies.
+- The plugin itself recognises stop words in English and Russian only. A stop in another language, or in words it does
+  not know, is left to Claude, which is told with every message how to stop the run: the model's judgment, not a
+  guarantee. `/autopilot off` always works.
 - Claude Code's built-in wait for a usage limit and the autopilot's own wait react to the same limit. Claude Code's
   continuation reaches the plugin as a message, so the autopilot's wake-up then stands down; this is covered by tests,
   not yet tried on a real limit. With a reset more than about an hour away, the autopilot also wakes the chat every 55

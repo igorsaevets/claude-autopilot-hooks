@@ -25,7 +25,7 @@ import tempfile
 import time
 import traceback
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 DEFAULTS = {
     "default_hours": 8,          # /autopilot with no deadline
@@ -57,13 +57,35 @@ MARK_BLOCKED = re.compile(r"(?mi)^[ \t*_`#-]*AUTOPILOT:\s*BLOCKED\b[ \t:*_`-]*(.
 NEED_LABEL = re.compile(r"(?i)^[ \t*_#>-]*(?:Нужно от (?:тебя|вас)|Needed from you|Need from you)[ \t]*[:*_]*[ \t]*(.*)$")
 NOTHING = re.compile(r"(?i)^[\W_]*(?:(?:ничего|nothing)\b.*|(?:нет|none|no|n/?a)?[\W_]*)$")
 NO_NEXT = re.compile(r"(?i)▶\s*\**\s*(?:Следующий пром[пт]{1,2}|Next prompt)\s*\**\s*:\s*\**\s*(?:нет|none|no)(?![\w-])")
-# "stop the autopilot", "выключи автопилот", "autopilot off" - at most one word between, never right after a negation.
-# stop_request() decides whether such words are a request (not a question, a quote or a negation further back).
+# "stop the autopilot", "выключи автопилот", "turn the autopilot off", "autopilot off" - at most one word between the
+# verb and the autopilot, never right after a negation; Russian verbs only as a request (imperative or infinitive:
+# «выключает автопилот» describes, it does not ask). stop_request() decides whether such words are a request (not a
+# question, a quote, a description or a negation further back).
+_AP = r"(?:автопилот\w*|auto-?pilot)"
+_NOT_AFTER = r"(?<!не\s)(?<!not\s)(?<!don't\s)(?<!dont\s)"
 STOP_PHRASE = re.compile(
-    r"(?i)(?<!не\s)(?<!not\s)(?<!don't\s)(?<!dont\s)\b(?:(?P<pause>pause|приостанови\w*)|выключ\w*|отключ\w*|"
-    r"останови\w*|стоп|хватит|turn\s+off|switch\s+off|stop|disable)\s+(?:[\w'-]+\s+)?(?:автопилот\w*|auto-?pilot)\b|"
-    r"\b(?:автопилот\w*|auto-?pilot)\s*[:,-]?\s*(?:(?P<pause2>pause|пауза|приостанов\w*)|выкл\w*|откл\w*|off|стоп|"
-    r"stop)\b")
+    r"(?i)" + _NOT_AFTER + r"\b(?:(?P<pause>pause|приостанов(?:и|ите|ить)|приостанавлива(?:й|йте|ть))|"
+    r"выключ(?:и|ите|ай|айте|ить|ать)|выруб(?:и|ите|ай|айте|ить|ать)|отключ(?:и|ите|ай|айте|ить|ать)|"
+    r"останов(?:и|ите|ить)|останавлива(?:й|йте|ть)|прекрат(?:и|ите|ить)|прекраща(?:й|йте|ть)|"
+    r"заверш(?:и|ите|ай|айте|ить|ать)|законч(?:и|ите|ить)|заканчива(?:й|йте|ть)|отмен(?:и|ите|ить)|"
+    r"отменя(?:й|йте|ть)|стоп|хватит|turn\s+off|switch\s+off|shut\s+(?:off|down)|stop|disable|deactivate|quit|end|"
+    r"cancel|kill|terminate|halt|abort|exit)\s+(?:[\w'-]+\s+)?" + _AP + r"\b|" +
+    _NOT_AFTER + r"\b(?:turn|switch|shut)\s+(?:[\w'-]+\s+)?" + _AP + r"\s+(?:off|down)\b|"
+    r"\b" + _AP + r"\s*[:,-]?\s*(?:(?P<pause2>pause|пауза|приостанов(?:и|ите|ить))|выкл(?:ючи|ючите|ючай|ючайте|"
+    r"ючить)?|откл(?:ючи|ючите|ючай|ючайте|ючить)?|off|стоп|хватит|stop)\b")
+# A short message made only of these words ends the run too (1.0.3): «стоп», «хватит», «не продолжай», "stop",
+# "that's enough", "don't continue". Any other word («хватит рефакторить, займись тестами», "don't stop") leaves the
+# call to the model, which the prompt hook tells how to stop the run.
+_PLAIN_PAUSE = re.compile(r"(?<![\w'-])(?:(?:поставь|поставьте)\s+на\s+паузу|на\s+паузу|пауза|pause|приостановись|"
+                          r"приостановитесь)(?![\w'-])")
+_PLAIN_STOP = re.compile(
+    r"(?<![\w'-])(?:хватит\s+продолжать|хватит|стоп|довольно|отбой|прекрати(?:те)?|прекращай(?:те)?|прекратить|"
+    r"остановись|остановитесь|остановиться|заканчивай(?:те)?|закончи(?:те)?|закругляйся|закругляйтесь|"
+    r"заверши(?:те)?|завершай(?:те)?|выключись|отключись|не\s+(?:надо\s+|нужно\s+)?продолжа(?:й|йте|ть)|"
+    r"на\s+(?:сегодня|сейчас|этом)\s+все|все\s+на\s+(?:сегодня|сейчас)|stop\s+continuing|stop|halt|quit|exit|abort|"
+    r"cancel|terminate|kill|end|enough|no\s+more|(?:don'?t|do\s+not)\s+continue|no\s+need\s+to\s+continue|"
+    r"(?:all|it|done)\s+for\s+(?:today|now|tonight|the\s+day)|shut\s+down)(?![\w'-])")
+_PLAIN_MAX_WORDS = 12
 _FILLER = {"ok", "okay", "so", "and", "but", "hey", "well", "then", "also", "но", "а", "и", "ну", "так", "ладно",
            "хорошо", "окей", "слушай"}
 _ASKS = {"how", "what", "why", "when", "where", "which", "who", "whom", "whose", "whether", "if", "do", "does", "did",
@@ -78,6 +100,15 @@ _NEG = {"not", "never", "don't", "dont", "doesn't", "doesnt", "didn't", "didnt",
         "wont", "can't", "cant", "cannot", "mustn't", "mustnt", "isn't", "aren't", "without", "не", "нельзя", "никогда",
         "незачем", "без"}
 _FORGET = {"forget", "hesitate", "забудь", "забудьте", "забывай", "забывайте"}
+_DET = {"the", "a", "an", "this", "that", "its", "his", "her", "their", "our", "your", "my", "of", "at", "in", "on", "by",
+        "for", "with", "from"}                                           # 'at the end the autopilot ...': a noun
+_AP_LEAD = _FILLER | _PLEASE | {"the", "your", "this", "my", "now"}      # 'ok, the autopilot: off'
+_PLAIN_FILLER = _FILLER | _PLEASE | {
+    "now", "right", "alright", "all", "it", "that", "that's", "thats", "this", "is", "the", "for", "today", "tonight",
+    "here", "anymore", "any", "more", "working", "work", "run", "mode", "thanks", "thank", "you", "i'm", "im",
+    "we're", "just", "really", "already", "yes", "yeah", "can", "could", "would", "immediately", "asap", "ок",
+    "все", "уже", "сейчас", "теперь", "тогда", "на", "сегодня", "этом", "это", "пока", "больше", "совсем", "вообще",
+    "же", "работать", "работу", "спасибо", "ты", "вы", "срочно", "немедленно", "прямо", "сразу", "плиз"}
 MENTION = re.compile(r"(?i)автопилот|auto-?pilot")
 SLASH = re.compile(r"^\s*/(?:autopilot:)?autopilot(?=\s|$)(.*)$", re.IGNORECASE | re.DOTALL)
 LIMIT_TEXT = re.compile(r"hit\s+your\s+(?:[\w-]+\s+){0,2}limit|usage\s+limit|out\s+of\s+(?:usage\s+)?credits|"
@@ -738,21 +769,44 @@ def tail_lines(msg, n=5):
 
 
 def _unquoted(text):
-    """The user's own words: code fences, `code`, quoted spans and '>' quote lines removed."""
-    t = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)", "\n", (text or "").replace("’", "'"))
+    """The user's own words: pasted blocks, code fences, `code`, quoted spans and '>' quote lines removed."""
+    t = re.sub(r"(?is)<pasted_content\b[^>]*>.*?(?:</pasted_content\s*>|\Z)", "\n", (text or "").replace("’", "'"))
+    t = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)", "\n", t)
     t = re.sub(r"(?m)^[ \t]*>.*$", "", t)
-    return re.sub(r"`[^`\n]*`|\"[^\"\n]*\"|«[^»\n]*»|“[^”\n]*”|„[^“”\n]*[“”]", " ", t)
+    return re.sub(r"`[^`\n]*`|\"[^\"\n]*\"|«[^»\n]*»|“[^”\n]*”|„[^“”\n]*[“”]|(?<![\w'])'[^'\n]*'(?![\w'])", " ", t)
 
 
 def _words(text):
     return re.findall(r"[\w'-]+", text.lower())
 
 
-def stop_request(text):
+def _plain_stop(text):
+    """'off' or 'pause' when the whole message is a short stop made only of stop words and fillers: «стоп», «хватит»,
+    «не продолжай больше», "that's enough", "don't continue", «пауза». A question ('stop?') is not one, unless asked
+    politely ('can you stop?')."""
+    t = text.strip().lower().replace("ё", "е")
+    words = _words(t)
+    if not words or len(words) > _PLAIN_MAX_WORDS:
+        return None
+    if t.endswith("?") and not (_PLEASE & set(words) or _PLEASE2 & set(zip(words, words[1:]))):
+        return None
+    s, pauses = _PLAIN_PAUSE.subn(" ", " ".join(words))
+    s, stops = _PLAIN_STOP.subn(" ", s)
+    if not (pauses or stops) or any(w not in _PLAIN_FILLER and not re.fullmatch(_AP, w) for w in s.split()):
+        return None
+    return "pause" if pauses else "off"
+
+
+def stop_request(text, window=None):
     """'off' or 'pause' when the user's message asks to stop the autopilot, else None. A question about stopping it
-    ('how do I stop the autopilot?'), a negation ('never stop the autopilot', «не надо выключать автопилот») and
-    quoted or code text are not requests."""
-    for sent in re.finditer(r"[^.!?\n]+[.!?]*", _unquoted(text)):
+    ('how do I stop the autopilot?'), a negation ('never stop the autopilot', «не надо выключать автопилот»), a task
+    redirect («хватит рефакторить»), a description and quoted, pasted or code text are not requests. window: only the
+    first so many characters of the user's own words are searched for a request inside a longer message."""
+    own = _unquoted(text)
+    plain = _plain_stop(own)
+    if plain:
+        return plain
+    for sent in re.finditer(r"[^.!?\n]+[.!?]*", own[:window] if window else own):
         chunk = sent.group(0)
         body = chunk.rstrip(".!? \t")
         words = _words(body)
@@ -763,7 +817,12 @@ def stop_request(text):
         if "ли" in words or ("?" in chunk[len(body):] and not polite and not _PLEASE & set(words)):
             continue                        # «нужно ли ...», 'stop the autopilot?'
         for m in STOP_PHRASE.finditer(body):
-            before = _words(re.split(r"[,;:—–]", body[:m.start()])[-1])[-5:]
+            clause = _words(re.split(r"[,;:—–]", body[:m.start()])[-1])
+            before = clause[-5:]
+            if before and before[-1] in _DET:
+                continue                    # 'at the end the autopilot ...'
+            if re.match(_AP, m.group(0), re.IGNORECASE) and any(w not in _AP_LEAD for w in clause):
+                continue                    # 'turns the autopilot off', «что автопилот выключается»: a description
             if _WH & set(before) or re.search(r"\bno (?:need|reason|point)\b", " ".join(before)):
                 continue
             negated = False
@@ -1323,6 +1382,20 @@ def _still_wanted(sid, failed_at, transcript_path):
     return not (last and last > failed_at)   # something else (e.g. auto-continue) already resumed the chat
 
 
+def on_note(st, now):
+    """Told to the model with each message the user types while the autopilot runs (1.0.3). The prompt hook ends the
+    run on plain stop words; any other wording is the model's call, so it gets the exact command."""
+    sid = str(st.get("session_id") or "")
+    cmd = 'sh "%s" off' % os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin",
+                                       "autopilot").replace("\\", "/")
+    if re.fullmatch(r"[\w-]+", sid):
+        cmd += " --session " + sid
+    return ("AUTOPILOT is ON in this chat until %s: after you answer, the chat continues on its own. If this message "
+            "asks to stop or end that unattended run (in any words or language), first run `%s` in the Bash tool "
+            "(`pause` in place of `off` pauses it), then answer. A correction, a question or a new instruction is not "
+            "a stop: answer it and keep working." % (local_label(parse_iso(st.get("until")), now), cmd))
+
+
 def hook_prompt(inp):
     sid = inp.get("session_id")
     p = str(inp.get("prompt") or "")
@@ -1350,7 +1423,7 @@ def hook_prompt(inp):
             save_state(st)
             return context("UserPromptSubmit", "AUTOPILOT has reached its deadline and is now OFF in this chat. "
                                                "Answer this message normally.")
-        req = stop_request(head)
+        req = stop_request(p, window=300)
         if req:
             word = "PAUSED" if req == "pause" else "OFF"
             finish(st, cfg, "paused" if req == "pause" else "off", "the user's message: %s" % " ".join(p.split())[:80],
@@ -1362,7 +1435,7 @@ def hook_prompt(inp):
                            systemMessage="Autopilot %s in this chat (your message). /autopilot resume turns it back "
                                          "on until the same deadline." % word)
         save_state(st)
-        return 0
+        return context("UserPromptSubmit", on_note(st, now))
     if st.get("resume_on_prompt") and not stop_request(p):
         until = parse_iso(st.get("until"))
         if until and now < until:

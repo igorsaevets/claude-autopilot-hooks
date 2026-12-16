@@ -67,7 +67,11 @@ files inside the project; a prompt outside turns the autopilot off and says why.
 
 - `autopilot status` - this chat's deadline, continuations used, what it works on, why it stopped.
 - `autopilot pause` / `autopilot resume` - stop continuing for a while, then go on until the same deadline. The user
-  can also type "pause the autopilot".
-- `autopilot off` - turn it off in this chat. The user can also type `/autopilot off` or "stop the autopilot".
+  can also type "pause", «пауза» or "pause the autopilot".
+- `autopilot off` - turn it off in this chat. The user can also type `/autopilot off`, a short stop such as "stop",
+  «стоп», «хватит», "don't continue", or "stop the autopilot".
+- While the autopilot is on, every user message reaches you with a note that names the exact `off` command for this
+  chat. When the user asks in other words or another language to end the unattended run, run that command before you
+  answer. A correction or a new instruction («хватит рефакторить, займись тестами», "stop using tabs") is not a stop.
 - `autopilot list` - every chat on this machine that has it on.
 - `autopilot doctor` - checks Python, the state folder, time zones and compaction settings.

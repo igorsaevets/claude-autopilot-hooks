@@ -68,8 +68,8 @@ autopilot doctor
 | `/autopilot tomorrow 9am -- 重构解析器` | `--` 把截止时间和任务分开。 |
 | `/autopilot forever` | 一直运行到被停止，最长 24 小时（`forever_hours`）。 |
 | `/autopilot status` | 截止时间、已用的继续次数、正在做什么、为什么停止。 |
-| `/autopilot pause` / `resume` | 暂停继续，之后按原来的截止时间接着工作。消息里写 “pause the autopilot” 也会暂停。 |
-| `/autopilot off` | 在当前对话中关闭自动驾驶。提出这个请求的消息（例如 “stop the autopilot”）效果相同。 |
+| `/autopilot pause` / `resume` | 暂停继续，之后按原来的截止时间接着工作。消息里写 “pause” 或 “pause the autopilot” 也会暂停。 |
+| `/autopilot off` | 在当前对话中关闭自动驾驶。提出这个请求的消息（例如 “stop” 或 “stop the autopilot”）效果相同。 |
 | `/autopilot help` | 显示用法，不会开启任何东西。 |
 
 能识别的截止时间：`11:00`、`23:30`、`11am`、`11 pm`、`noon`、`tomorrow 9am`、`3h`、`90m`、`2h30m`、`for 2 hours`、`in 45 minutes`，完整的 ISO 时间（如 `2026-12-17T11:00+08:00`），带偏移的时间（`11:00 UTC+8`、`09:00 +08:00`）或带时区的时间（`11:00 Asia/Shanghai`、`11am PT`），以及俄语写法。单独一个数字表示钟点：`/autopilot 11` 表示到 11:00。如果数字后面跟着任务，这个数字会被当作任务的一部分，所以这时请写 `until 11` 或 `11:00`。不存在的时间（如 `25:00`）或写错的时区、偏移（如 `11:00 UTC+25`）会报错，而不会变成任务的一部分。今天已经过去的时间表示明天。超过 30 天的截止时间会被拒绝。
@@ -90,9 +90,9 @@ autopilot off
 - **预算。** 每次开启最多 200 次继续（`max_turns`）。
 - **队列已空**（队列模式，见下文）。
 - **错误。** 遇到需要你处理的错误（身份验证、账单、模型不可用）时关闭。其他 API 错误会以逐渐增加的间隔重试，最多连续 4 次（`error_cap`）。用量限制会一直等到重置，最多 6 小时（`limit_poll_hours`）。如果因错误而放弃，你的下一条消息会重新开启它，除非这条消息要求关闭它。
-- **你。** `/autopilot off`、`autopilot off`，或者一条提出这个请求的消息：“stop the autopilot”、“Can you turn off the autopilot?”（目前只识别英文和俄文的说法）。“pause the autopilot” 会暂停它。关于它的提问（“how do I stop the autopilot?”）、否定（“never stop the autopilot”）以及引号、`代码` 或 `>` 引用中的文字都不算。只检查消息的前 300 个字符。
+- **你。** `/autopilot off`、`autopilot off`，或者一条提出这个请求的消息。只由停止用语组成的简短消息会结束运行：“stop”“enough”“don't continue”“that's enough for today”，以及俄文的 «стоп»、«хватит»、«не продолжай больше»。点名自动驾驶的请求也一样：“stop the autopilot”“Can you turn off the autopilot?”“quit the autopilot”。“pause” 或 “pause the autopilot” 会暂停它。改派任务（“stop using tabs”）、关于它的提问（“how do I stop the autopilot?”）、否定（“don't stop”）以及引号、`代码`、`>` 引用或粘贴块中的文字都不算。较长的消息只检查前 300 个字符。此外，自动驾驶开启时你发的每条消息都会附带一条给 Claude 的提示：回答之后对话会自动继续，并给出停止运行的命令。因此用其他说法或其他语言（包括中文）提出的停止请求，由 Claude 自己判断并执行。
 
-自动驾驶开启时你发了消息，Claude 会先回答，之后自动驾驶继续。如果一个轮次结束时还有后台任务在运行（`run_in_background`、Monitor），它不会继续这个轮次；后台任务的通知会唤醒对话。此时标记、截止时间和继续次数上限照样生效；如果已过截止时间，自动驾驶会直接关闭，不再要收尾回复。
+自动驾驶开启时你发了消息，Claude 会先回答，之后自动驾驶继续，除非这条消息让它停止了。按 Esc 只会中断当前回复，不会关闭自动驾驶：对话会等你，你的下一条消息得到回答后运行会继续，除非那条消息要求停止。如果一个轮次结束时还有后台任务在运行（`run_in_background`、Monitor），它不会继续这个轮次；后台任务的通知会唤醒对话。此时标记、截止时间和继续次数上限照样生效；如果已过截止时间，自动驾驶会直接关闭，不再要收尾回复。
 
 ## 工作原理
 
@@ -104,7 +104,7 @@ autopilot off
 | `PreCompact` | 让自动压缩在轮次之间进行，轮次进行中则推迟，但绝不超过 `ceiling_tokens`（460K）或模型窗口的 80%。出错后的恢复性压缩会立即执行（见[限制](#限制)），空闲 50 分钟后的压缩也会执行。它还会要求摘要保留自动驾驶的状态。 |
 | `SessionStart` | 在压缩或 `--resume` 之后，提醒模型自动驾驶仍在运行以及正在做什么。如果已经关闭，也会明确说明，避免摘要里残留的“开启”被当真。 |
 | `StopFailure` | 等过失败的轮次（API 错误或用量限制），然后唤醒对话继续。 |
-| `UserPromptSubmit` | 处理 `/autopilot ...` 命令，不消耗模型 token，并留意你消息中 “stop the autopilot”、“pause the autopilot” 这样的请求。 |
+| `UserPromptSubmit` | 处理 `/autopilot ...` 命令，不消耗模型 token；留意你消息中 “stop”“stop the autopilot”“pause” 这样的请求；自动驾驶开启时告诉 Claude 如何停止它。 |
 | `Notification` | 当 Claude 停在权限对话框前等待时，把运行标记为停滞（STALLED），并执行你的 `notify_command`。 |
 
 状态保存在 `~/.claude/autopilot/`（或 `$CLAUDE_CONFIG_DIR/autopilot/`、`$AUTOPILOT_HOME`）：每个对话在 `sessions/` 下有一个 JSON 文件，在 `logs/` 下有一个日志。结束的对话 14 天后清理。插件本身不向网络发送任何内容；你设置的 `notify_command`（例如 webhook）会发送你在其中写的内容。
@@ -237,7 +237,7 @@ Claude Code 2.1.234 及以上版本本身就会等待 claude.ai 用量限制重�
 - 出错后的唤醒依赖 `StopFailure` hook。它在交互式会话中生效，在 `claude -p` 运行中不生效。
 - 连续 8 次继续都没有工具调用后，Claude Code 就不再执行 Stop hook 的要求。“没有进展”检查会在那之前停止自动驾驶。
 - 权限对话框会让运行停滞（见[权限](#权限)）。
-- 截止时间只识别英文和俄文。任务可以用任何语言书写，但像“到早上7点”这样的截止时间不会被识别：整行都会成为任务，并使用默认截止时间（`default_hours`，8 小时）。用自然语言停止（如 “stop the autopilot”）同样只识别英文和俄文；`/autopilot off` 在任何情况下都有效。
+- 截止时间只识别英文和俄文。任务可以用任何语言书写，但像“到早上7点”这样的截止时间不会被识别：整行都会成为任务，并使用默认截止时间（`default_hours`，8 小时）。插件自己只识别英文和俄文的停止说法（如 “stop”“stop the autopilot”）；其他语言的停止请求由 Claude 根据每条消息附带的提示自行执行（运行 `autopilot off`），这取决于模型的判断。`/autopilot off` 在任何情况下都有效。
 - Claude Code 内置的用量限制等待和自动驾驶自己的等待会对同一个限额作出反应。Claude Code 的继续消息会作为一条消息到达插件，所以自动驾驶的唤醒会取消；这一点有测试覆盖，但还没有在真实的限额上验证过。如果重置时间在大约一小时以后，自动驾驶在那之前还会每 55 分钟唤醒一次对话，每次都会再次撞上限额。
 - 插件无法区分你的消息和进入对话的其他提示：计划任务或 `/loop` 的触发、后台子代理的汇报、来自另一个会话的消息、Claude Code 在用量限制后的自动继续。它们都被当作你的消息：在因错误停止之后，它们会重新开启自动驾驶；其中要求关闭自动驾驶的那一条会把它关掉。
 - Claude Code 不会说明一次压缩是不是在从上下文超限错误中恢复。插件通过对话记录里的错误来识别这种压缩；如果错误还没写进记录，插件可能推迟这次恢复，那个请求会失败，自动驾驶会像对待其他 API 错误一样等过去。

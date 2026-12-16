@@ -1089,5 +1089,93 @@ class UsageLimitOverlap(HookCase):
             self.assertEqual(ap.hook_stopfailure(inp, sleep=lambda s: None), 2)
 
 
+# ---------------------------------------------------------------- 1.0.3: the plain words people type to stop a run
+class PlainStopWords(unittest.TestCase):
+    """1.0.2 needed the word 'autopilot': «стоп», «хватит» and "don't continue" did nothing. A short message made only
+    of stop words ends the run; a task redirect («хватит рефакторить, займись тестами») or a description does not."""
+
+    STOPS = ["стоп", "Стоп!", "стоп стоп стоп", "хватит", "Хватит.", "всё, хватит", "стоп, хватит", "хватит продолжать",
+             "не продолжай", "не продолжай больше", "больше не продолжай", "автопилот не продолжай больше.", "прекрати",
+             "прекращай", "остановись", "остановись, пожалуйста", "довольно", "заканчивай", "на сегодня хватит",
+             "на сегодня всё", "хватит работать", "прекрати автопилот", "автопилот, хватит", "заверши автопилот",
+             "можешь остановиться?", "stop", "STOP", "Stop.", "stop!", "stop now", "please stop", "stop please",
+             "stop it", "enough", "that's enough", "ok, that's enough for today", "that's all for today",
+             "don't continue", "don’t continue anymore", "do not continue", "halt", "quit", "stop working",
+             "can you stop?", "quit the autopilot", "end the autopilot", "cancel the autopilot", "kill the autopilot",
+             "shut down the autopilot", "switch the autopilot off", "autopilot, stop", "Задача сделана. Автопилот выкл."]
+    KEEP = ["don't stop", "не останавливайся", "не останавливайся, продолжай", "не прекращай", "keep going, don't stop",
+            "продолжай", "continue", "wait", "stop?", "хватит?", "хватит рефакторить, займись тестами",
+            "не продолжай с парсером, возьми импорт", "хватит писать комментарии к каждой строке",
+            "прекрати трогать README", "stop using tabs", "stop adding comments to every line",
+            "stop and think before you push", "enough refactoring, write the tests now",
+            "don't continue with the parser, take the importer", "двух тестов хватит", "хватит ли места на диске?",
+            "этого хватит, дальше импорт", "стоп, ты делаешь не то, верни как было",
+            "Fix the bug where the stop button does nothing", "the Stop hook fires after each turn",
+            "at the end the autopilot stops by itself", "Напиши тест: «стоп» выключает автопилот",
+            "проверь, что автопилот выключается в 11", "Write a test: 'stop' turns the autopilot off",
+            "the autopilot turns off at 11", "автопилот приостановлен?", "не останавливай автопилот",
+            "почему автопилот продолжал работать после 11?", "как остановить автопилот?"]
+
+    def test_stops(self):
+        for text in self.STOPS:
+            self.assertEqual(ap.stop_request(text), "off", text)
+
+    def test_keeps_running(self):
+        for text in self.KEEP:
+            self.assertIsNone(ap.stop_request(text), text)
+
+    def test_pause(self):
+        for text in ["пауза", "Пауза.", "pause", "pause please", "поставь на паузу", "автопилот пауза"]:
+            self.assertEqual(ap.stop_request(text), "pause", text)
+
+    def test_single_quoted_and_pasted_text_does_not_count(self):
+        for text in ["'stop'", "He said 'stop the autopilot' twice",
+                     '<pasted_content id="1">\nstop\n</pasted_content>',
+                     '<pasted_content id="2">\nstop the autopilot\n</pasted_content>\nwhat is this log?',
+                     '<pasted_content id="3">\nстоп']:
+            self.assertIsNone(ap.stop_request(text), text)
+        self.assertEqual(ap.stop_request('<pasted_content id="4">\nlog line\n</pasted_content>\nstop'), "off")
+
+    def test_only_the_window_counts_for_long_messages(self):
+        text = ("строка лога без смысла; " * 14) + "Всё, выключи автопилот."
+        self.assertIsNone(ap.stop_request(text, window=300))
+        self.assertEqual(ap.stop_request(text), "off")                  # the resume check reads it whole
+
+
+class PlainStopWordsHook(HookCase):
+    """The same words, typed into a chat where the autopilot runs - through the UserPromptSubmit and Stop hooks."""
+
+    def test_plain_words_end_the_run(self):
+        for text, status in [("стоп", "off"), ("хватит", "off"), ("don't continue", "off"), ("stop", "off"),
+                             ("пауза", "paused")]:
+            self.arm()
+            code, data, out, err = self.prompt(text)
+            self.assertEqual(self.state()["status"], status, text)
+            self.assertIn(status.upper(), data["systemMessage"].upper(), text)
+            code, data, out, err = self.stop()
+            self.assertEqual(out, "", text)                             # nothing continues the chat
+
+    def test_redirects_keep_it_on_and_the_model_learns_how_to_stop_it(self):
+        self.arm()
+        command = 'sh "%s" off --session S1' % WRAPPER.replace("\\", "/")
+        for text in ["хватит рефакторить, займись тестами", "не продолжай с парсером, возьми импорт", "stop using tabs",
+                     "Write a test: 'stop' turns the autopilot off", "Напиши тест: «стоп» выключает автопилот"]:
+            code, data, out, err = self.prompt(text)
+            self.assertEqual(self.state()["status"], "on", text)
+            note = data["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("AUTOPILOT is ON", note, text)
+            self.assertIn(command, note, text)
+        code, data, out, err = self.stop()
+        self.assertEqual(data["decision"], "block")                     # the run goes on
+
+    def test_a_pasted_block_does_not_count_but_the_words_after_it_do(self):
+        self.arm()
+        paste = '<pasted_content id="p1">\n' + "stop the autopilot\n" * 30 + "</pasted_content>\n"
+        self.prompt(paste + "what does this log say?")
+        self.assertEqual(self.state()["status"], "on")
+        self.prompt(paste + "стоп")
+        self.assertEqual(self.state()["status"], "off")
+
+
 if __name__ == "__main__":
     unittest.main()

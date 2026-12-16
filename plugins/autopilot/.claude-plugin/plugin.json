@@ -1,7 +1,7 @@
 {
   "name": "autopilot",
   "displayName": "Autopilot",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Keep a Claude Code chat working on its own until a deadline you set in that chat (/autopilot until 11am). Continues after every reply, times compaction to turn boundaries, waits out API errors and usage limits, and stops on AUTOPILOT: DONE or BLOCKED. Each chat keeps its own settings.",
   "author": {
     "name": "Igor Saevets",
