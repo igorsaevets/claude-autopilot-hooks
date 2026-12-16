@@ -1,0 +1,275 @@
+# Claude Code 自动驾驶（Autopilot）：你睡觉时 Claude 继续工作
+
+[![CI](https://github.com/igorsaevets/claude-autopilot-hooks/actions/workflows/ci.yml/badge.svg)](https://github.com/igorsaevets/claude-autopilot-hooks/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-d97757.svg)](#安装)
+[![Python 3.9+, no dependencies](https://img.shields.io/badge/python-3.9%2B%20%C2%B7%20no%20dependencies-brightgreen.svg)](#安装)
+
+[English](README.md) · [Русский](README.ru.md) · **简体中文**
+
+**痛点。** Claude 订阅的额度按时钟刷新：会话限额每五小时重置一次，每周限额每周重置一次，重置前没用完的额度不会留到下一个周期（[Claude 用量限制说明](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)）。夜里额度闲置，项目的待办清单（backlog）却在等人输入“继续”。**价值。** 你已经付费的订阅在你睡觉时变成完成的工作，早上只需读一份总结，不必盯着每一条回复。**方案。** 输入 `/autopilot until 7am`，然后去睡觉。插件会让这个对话一直工作：每次停下都自动发送下一条“继续，自己做决定”，让任务挺过上下文压缩，等待用量限制重置和 API 错误恢复，到 7:00、工作完成或真正需要你时才停下。
+
+<div itemscope itemtype="https://schema.org/SoftwareApplication">
+
+<span itemprop="description"><strong itemprop="name">Autopilot for Claude Code</strong>（Claude Code 自动驾驶插件）是 Anthropic 的 Claude Code 的一个免费开源插件：它让一个对话在无人值守的情况下持续工作，直到你在该对话中设定的截止时间。它由六个 Claude Code hook（钩子）和一个只用 Python 标准库的文件组成，在你的电脑上运行（<span itemprop="operatingSystem">Windows、macOS 和 Linux</span>），不向网络发送任何数据。</span>许可证：<a itemprop="license" href="https://github.com/igorsaevets/claude-autopilot-hooks/blob/main/LICENSE">MIT</a>。
+
+</div>
+
+```text
+/autopilot until 7am 按顺序完成 BACKLOG.md 里的任务；自己做决定，不用等我
+```
+
+截止时间请用英文或数字书写（`until 7am`、`7:00`、`3h`）；任务本身可以用中文写。中文时间说法（如“到早上7点”）目前还无法识别，见[限制](#限制)。
+
+所有设置都只属于设置它的那个对话。同一个项目里的两个对话可以有不同的截止时间，也可以一个开着自动驾驶、一个不开，互不影响。
+
+## 安装
+
+在 Claude Code 中：
+
+```text
+/plugin marketplace add igorsaevets/claude-autopilot-hooks
+/plugin install autopilot@claude-autopilot-hooks
+```
+
+Claude Code 2.1.275 及以上版本可以一行完成：
+
+```text
+/plugin install autopilot --marketplace igorsaevets/claude-autopilot-hooks
+```
+
+或者在终端中：
+
+```bash
+claude plugin marketplace add igorsaevets/claude-autopilot-hooks
+claude plugin install autopilot@claude-autopilot-hooks
+```
+
+安装结果会显示插件是否已经生效；如果提示需要，运行 `/reload-plugins`。然后检查配置：
+
+```bash
+autopilot doctor
+```
+
+在对话的 Bash 工具中运行（也可以让 Claude 代劳：“run autopilot doctor”）。最后会输出 `VERDICT: OK`，或者列出需要修复的问题。
+
+**环境要求**
+
+- 支持插件的 Claude Code；已在 Claude Code 2.1.335（2026 年 12 月）上测试。等待用量限制和错误恢复依赖 `StopFailure` hook，它在交互式会话中生效。
+- `PATH` 中有 Python 3.9 或更高版本（`python3`、`python` 或 `py -3`）。不需要安装任何包。要指定解释器，请设置 `AUTOPILOT_PYTHON=/path/to/python`。
+- Windows：需要 Git for Windows，Claude Code 用它运行 hook。在 Windows 上使用 `Asia/Shanghai`、`PT` 这样的时区名称还需要 `pip install tzdata`；UTC 偏移（`11:00 UTC+8`）不需要。
+
+## 使用方法
+
+| 输入 | 效果 |
+|---|---|
+| `/autopilot until 11am` | 在当前对话中开启自动驾驶，直到本地时间 11:00。这条命令不会发给模型；接着发送任务即可。 |
+| `/autopilot 3h 修复不稳定的测试` | 开启 3 小时，并立即开始这个任务。 |
+| `/autopilot tomorrow 9am -- 重构解析器` | `--` 把截止时间和任务分开。 |
+| `/autopilot forever` | 一直运行到被停止，最长 24 小时（`forever_hours`）。 |
+| `/autopilot status` | 截止时间、已用的继续次数、正在做什么、为什么停止。 |
+| `/autopilot pause` / `resume` | 暂停继续，之后按原来的截止时间接着工作。 |
+| `/autopilot off` | 在当前对话中关闭自动驾驶。 |
+| `/autopilot help` | 显示用法，不会开启任何东西。 |
+
+能识别的截止时间：`11:00`、`23:30`、`11am`、`11 pm`、`noon`、`tomorrow 9am`、`3h`、`90m`、`2h30m`、`for 2 hours`、`in 45 minutes`，完整的 ISO 时间（如 `2026-12-17T11:00+08:00`），带偏移的时间（`11:00 UTC+8`、`09:00 +08:00`）或带时区的时间（`11:00 Asia/Shanghai`、`11am PT`），以及俄语写法。单独一个数字表示钟点：`/autopilot 11` 表示到 11:00。如果数字后面跟着任务，这个数字会被当作任务的一部分，所以这时请写 `until 11` 或 `11:00`。今天已经过去的时间表示明天。超过 30 天的截止时间会被拒绝。
+
+也可以直接用自然语言告诉 Claude，例如 “keep working on this until 6 pm, I'm going out”（插件 skill 的触发词目前是英文和俄文）。Claude 会通过插件的 skill 用命令行开启自动驾驶：
+
+```bash
+autopilot on --until "18:00" --goal "完成导入器及其测试"
+autopilot status
+autopilot off
+```
+
+## 何时停止
+
+- **截止时间。** 到截止时间后，它会再要一条最后的回复：把工作推进到安全的节点并做总结，然后自行关闭。用 `"wrapup": false` 可以关掉这条收尾回复。
+- **模型表示已完成或卡住。** 以 `AUTOPILOT: DONE` 这一行结尾的回复会结束运行。以 `AUTOPILOT: BLOCKED <需要什么>` 结尾的回复会让它停下，直到你回来。这些标记只在回复的最后几行才算数，所以被引用的标记不会让它停止。
+- **没有进展。** 连续三个被继续的轮次都没有一次成功的工具调用（`no_progress_cap`）。
+- **预算。** 每次开启最多 200 次继续（`max_turns`）。
+- **队列已空**（队列模式，见下文）。
+- **错误。** 遇到需要你处理的错误（身份验证、账单、模型不可用）时关闭。其他 API 错误会以逐渐增加的间隔重试，最多连续 4 次（`error_cap`）。用量限制会一直等到重置，最多 6 小时（`limit_poll_hours`）。如果因错误而放弃，你的下一条消息会重新开启它。
+- **你。** `/autopilot off`、`autopilot off`，或者在普通消息里写 “stop the autopilot”（目前只识别英文和俄文的说法）。
+
+自动驾驶开启时你发了消息，Claude 会先回答，之后自动驾驶继续。如果一个轮次结束时还有后台任务在运行（`run_in_background`、Monitor），它不会插手；后台任务的通知会唤醒对话。
+
+## 工作原理
+
+六个 hook；在从未开启过自动驾驶的对话里，它们什么都不做：
+
+| Hook | 自动驾驶开启时的作用 |
+|---|---|
+| `Stop` | 决定这个轮次能否结束。如果不能，就发送继续消息：截止时间、剩余时间、任务或队列中的提示词，以及规则（“不要提问，自己决定；完成时以 AUTOPILOT: DONE 结尾”）。 |
+| `PreCompact` | 让自动压缩在轮次之间进行，轮次进行中则推迟，但绝不超过 `ceiling_tokens`（460K）或模型窗口的 80%。出错后的恢复性压缩总会执行，空闲 50 分钟后的压缩也会执行。它还会要求摘要保留自动驾驶的状态。 |
+| `SessionStart` | 在压缩或 `--resume` 之后，提醒模型自动驾驶仍在运行以及正在做什么。如果已经关闭，也会明确说明，避免摘要里残留的“开启”被当真。 |
+| `StopFailure` | 等过失败的轮次（API 错误或用量限制），然后唤醒对话继续。 |
+| `UserPromptSubmit` | 处理 `/autopilot ...` 命令，不消耗模型 token，并留意你消息中的 “stop the autopilot”。 |
+| `Notification` | 当 Claude 停在权限对话框前等待时，把运行标记为停滞（STALLED），并执行你的 `notify_command`。 |
+
+状态保存在 `~/.claude/autopilot/`（或 `$CLAUDE_CONFIG_DIR/autopilot/`、`$AUTOPILOT_HOME`）：每个对话在 `sessions/` 下有一个 JSON 文件，在 `logs/` 下有一个日志。结束的对话 14 天后清理。不会向网络发送任何内容。
+
+## 上下文压缩
+
+Claude Code 会在上下文快满时自行压缩（compact）。插件只是把这个时刻挪到轮次结束时，并设有硬上限。你不需要改任何设置。有两个设置值得了解：
+
+- 在 1M 上下文的模型上，Claude Code 自己选择压缩时机。如果希望更早压缩，可以在 `~/.claude/settings.json` 中设置 [`autoCompactWindow`](https://code.claude.com/docs/en/settings-reference)，例如 `"autoCompactWindow": 250000`。插件仍会先让进行中的轮次完成。
+- 在插件配置中设置 `"compact_gate": false`，或使用 `autopilot on --no-compact-gate`，就把时机完全交给 Claude Code。
+
+## 权限
+
+自动驾驶无法替你回答权限对话框。运行中一旦弹出权限对话框，就会停下等你回来：`autopilot status` 会显示 STALLED，`notify_command` 可以通知你。离开前，请用[权限规则](https://code.claude.com/docs/en/permissions)或适合任务的权限模式，预先允许任务需要的操作。
+
+## 队列模式
+
+没有给出任务时，自动驾驶会寻找队列：项目文件夹或该对话的记忆文件夹中的 `NOW.md`，其中包含 `## NEXT` 块：
+
+```markdown
+## NEXT
+Status: READY
+Prompt: `prompts/next-task.md`
+```
+
+当一个轮次结束且 `NEXT` 为 `READY` 时，它会发送那个提示词并记录下来，因此同一个提示词既不会发送两次，也不会同时发给两个对话。模型工作时把该块标记为 `TAKEN`，完成后把下一个提示词写成 `READY`，没有剩余任务时写 `Status: NONE`，运行随之结束。可以用 `autopilot on --queue path/to/QUEUE.md` 或配置中的 `"queue": "path"` 指定其他文件。格式与 [long-project-handoff](https://github.com/igorsaevets/long-project-handoff) 插件一致。
+
+## 配置
+
+设置按以下顺序读取，后面的覆盖前面的：
+
+1. 内置默认值；
+2. `~/.claude/autopilot/config.json`，适用于这台机器上的所有对话；
+3. `<project>/.claude/autopilot.json`，适用于单个项目；
+4. 对话开启时附带的参数（`--max-turns`、`--queue`、`--no-compact-gate`）。
+
+```json
+{
+  "default_hours": 4,
+  "max_turns": 100,
+  "continue_prefix": "Continue.",
+  "notify_command": "notify-send \"Claude autopilot\" \"$AUTOPILOT_STATUS: $AUTOPILOT_REASON\""
+}
+```
+
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `default_hours` | 8 | `/autopilot` 没有给出截止时间时的时长。 |
+| `forever_hours` | 24 | “forever” / “until stopped” 的实际时长。 |
+| `max_days` | 30 | 更远的截止时间会被拒绝。 |
+| `max_turns` | 200 | 每次开启最多继续多少次。 |
+| `no_progress_cap` | 3 | 连续多少个没有成功工具调用的继续轮次后停止。 |
+| `compact_gate` | true | 把自动压缩推迟到轮次结束。 |
+| `ceiling_tokens` | 460000 | ……但上下文绝不超过这个大小。 |
+| `ceiling_ratio` | 0.8 | ……也不超过模型上下文窗口的这个比例。 |
+| `assumed_window` | 200000 | Claude Code 报告真实窗口大小之前假定的窗口大小。 |
+| `idle_minutes` | 50 | 对话空闲这么久后，可以随时压缩。 |
+| `boundary_minutes` | 30 | 轮次结束后多长时间内的压缩仍算“在轮次之间”。 |
+| `queue` | `"auto"` | 队列文件、`"auto"`（没有任务时寻找 `NOW.md`）或 `null`。 |
+| `continue_prefix` | `""` | 每条继续消息的第一行。 |
+| `append_file` | null | 附加到每条继续消息末尾的文件，用于你自己的常设指令。如果文件里有 `text` 代码块，则只使用该代码块。 |
+| `wrapup` | true | 截止后发送一条收尾回复。 |
+| `wrapup_minutes` | 15 | 截止前多久开始提醒模型时间快到了。 |
+| `error_cap` | 4 | 连续等待的 API 错误次数上限。 |
+| `limit_poll_hours` | 6 | 等待用量限制重置的最长时间。 |
+| `max_wait_seconds` | 3300 | 单次最长等待（hook 自身的超时是 3600 秒）。 |
+| `notify_command` | null | 自动驾驶停止或停滞时运行的 shell 命令。它会收到环境变量 `AUTOPILOT_STATUS`、`AUTOPILOT_REASON`、`AUTOPILOT_SESSION`、`AUTOPILOT_PROJECT`。只从 `~/.claude/autopilot/config.json` 读取。 |
+| `keep_days` | 14 | 结束的对话文件在这么多天后删除。 |
+
+项目 `autopilot.json` 中的相对路径从项目文件夹算起。项目文件会随项目的每一次克隆一起分发，所以它不能运行命令，也不能读取项目以外的文件：在项目文件里，`notify_command` 会被忽略，`append_file` 和 `queue` 只有指向项目内部时才生效。这些请在 `~/.claude/autopilot/config.json` 中设置。`autopilot doctor` 会列出每个被忽略的键。
+
+`notify_command` 示例。macOS：`osascript -e "display notification \"$AUTOPILOT_REASON\" with title \"Claude autopilot\""`。Linux：`notify-send "Claude autopilot" "$AUTOPILOT_REASON"`。Windows 上命令通过 `cmd.exe` 运行，例如一行 PowerShell 命令，或者用 `curl` 调用聊天机器人的 webhook。
+
+## 与 /goal、/loop、Ralph Wiggum 和内置自动继续的区别
+
+- [`/goal`](https://code.claude.com/docs/en/goal) 让 Claude 一直工作到某个条件满足为止；每个轮次结束后由模型检查条件。如果“完成”可以从对话本身判断，就用它。如果期限是一个钟点、工作来自提示词队列，或者希望压缩发生在轮次之间，就用自动驾驶。自动驾驶用普通代码做判断，不额外调用模型。同一个对话里只用其中一个：两者都会在轮次结束后让它继续，指令会混在一起。
+- [`/loop`](https://code.claude.com/docs/en/commands) 按固定间隔重复执行一个提示词，例如每 5 分钟检查一次部署。自动驾驶则是一个轮次接一个轮次地推进同一项工作。
+- [Ralph Loop](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/ralph-loop)（`/ralph-loop`，在 Anthropic 官方插件市场中）把 Geoffrey Huntley 的 [Ralph Wiggum 技法](https://ghuntley.com/ralph/)做成了插件：`Stop` hook 在每个轮次结束后把同一个提示词重新发回，直到出现约定的完成短语或达到迭代上限。自动驾驶同样通过 `Stop` hook 继续，但它按钟点停止，发送的是继续消息或队列中的下一个提示词，而不是同一个提示词，并且还会安排压缩时机、等待错误恢复。
+- 从 2.1.234 版起，通过 claude.ai 订阅登录的交互式 Claude Code 会话会自己等待用量限制重置，然后继续被打断的任务（[Wait for a usage limit to reset](https://code.claude.com/docs/en/interactive-mode#wait-for-a-usage-limit-to-reset)；设置项 `autoContinueAtUsageLimit`，默认开启；在你没有发消息的情况下自动继续三次后就会停止）。它只接续被限额打断的任务，不会在一次回复正常结束后继续。Claude Code 自身的重试处理的是请求内部短暂的网络错误。自动驾驶则在每次回复后继续，直到你的截止时间；轮次失败后，它也会自己等待并唤醒对话。
+
+## 常见问题
+
+### 怎样让 Claude Code 在我睡觉时通宵工作？
+
+安装插件，预先允许任务需要的工具（见[权限](#权限)），输入 `/autopilot until 7am <任务>`，然后让对话保持打开、电脑保持唤醒。对话会一轮接一轮地继续。到 7:00 时，它还有最后一轮，用来把工作推进到安全的节点并写总结，然后自动驾驶自行关闭。
+
+### 怎样让 Claude Code 不再停下来问“要不要继续”？
+
+自动驾驶开启时，它的 `Stop` hook 会给每个结束的轮次发送下一条继续消息：截止时间、剩余时间、任务和规则“不要提问，自己决定”。只有到截止时间、模型写出 `AUTOPILOT: DONE` 或 `AUTOPILOT: BLOCKED <需要什么>`、或连续三轮没有进展时，运行才会结束。
+
+### 自动驾驶能挺过自动压缩（auto-compact）吗？
+
+能。上下文满了时 Claude Code 照常压缩。插件把这个时刻挪到轮次结束时，压缩之后再告诉模型自动驾驶仍在运行、正在做什么。见[上下文压缩](#上下文压缩)。
+
+### 五小时或每周用量限制用完了会怎样？
+
+Claude Code 2.1.234 及以上版本本身就会等待 claude.ai 用量限制重置，并继续被打断的任务（默认开启）。自动驾驶也有自己的等待：它会从错误信息中读出重置时间（如果有的话），等待，然后唤醒对话继续。它最多等 6 小时（`limit_poll_hours`），而且绝不超过你的截止时间。如果限额要更晚才重置，自动驾驶会关闭，你的下一条消息会重新开启它。等待需要交互式会话。
+
+### 每个对话可以有自己的截止时间吗？
+
+可以。设置按对话（按 `session_id`）保存：一个对话里的 “until 11am” 永远不会影响另一个对话，即使它们在同一个项目里。
+
+### 可以用中文写截止时间吗？
+
+目前不行。截止时间只识别英文和俄文写法，请写 `until 7am`、`7:00`、`3h` 这样的形式；任务本身可以用中文。如果写成“到早上7点”，整行都会被当作任务，并使用默认截止时间（`default_hours`，8 小时）。
+
+### 支持 Windows、macOS 和 Linux 吗？
+
+支持。CI 在这三个系统上运行测试。在 Windows 上，Claude Code 通过 Git for Windows 运行 hook，所以需要安装它。
+
+### 会把我的代码发送到别处吗？
+
+不会。插件本身不进行任何网络调用；状态和日志都保存在 `~/.claude/autopilot/`。你配置的 `notify_command` 会执行你写进去的命令。Claude Code 本身照常与 Anthropic 通信。
+
+### 要花多少钱？
+
+插件免费（MIT 许可证）。每个被继续的轮次都是普通的 Claude Code 轮次，所以会计入你的 Claude 订阅额度或 API 账单。设置更近的截止时间或更小的 `max_turns` 可以限制用量。
+
+### 让它无人值守运行安全吗？
+
+它无法替你批准权限对话框：任何没有预先允许的操作都会让运行停下，直到你回来。硬性停止条件包括截止时间、每次开启 200 次继续、连续三轮没有进展，以及需要你处理的错误；“forever” 实际是 24 小时。hook 出错时不会阻塞：如果插件本身出了问题，对话的表现就像没有安装插件一样。
+
+## 限制
+
+- 对话必须保持打开：自动驾驶在 Claude Code 内部运行，不会启动新的会话。请让电脑保持唤醒，例如在 macOS 上用 `caffeinate`，在 Windows 上调整电源设置。
+- 出错后的唤醒依赖 `StopFailure` hook。它在交互式会话中生效，在 `claude -p` 运行中不生效。
+- 连续 8 次继续都没有工具调用后，Claude Code 就不再执行 Stop hook 的要求。“没有进展”检查会在那之前停止自动驾驶。
+- 权限对话框会让运行停滞（见[权限](#权限)）。
+- 截止时间只识别英文和俄文。任务可以用任何语言书写，但像“到早上7点”这样的截止时间不会被识别：整行都会成为任务，并使用默认截止时间（`default_hours`，8 小时）。用自然语言停止（如 “stop the autopilot”）同样只识别英文和俄文；`/autopilot off` 在任何情况下都有效。
+- Claude Code 内置的用量限制等待和自动驾驶自己的等待会对同一个限额作出反应。两者同时开启时的表现还没有测试过。
+
+## 故障排查
+
+- `autopilot doctor`：检查 Python、状态文件夹、时区和压缩设置。它还会提醒你 `settings.json` 中是否有其他自动驾驶 hook，它们会和本插件同时运行。
+- `autopilot status`、`autopilot log -n 50`：这个对话的自动驾驶做了什么、为什么停止。
+- `autopilot list`：所有开启了自动驾驶的对话；`autopilot list --all` 也包括已结束的。
+- `~/.claude/autopilot/errors.log`：hook 故障。hook 出错时不会阻塞：对话的表现就像没有安装插件一样。
+- 在 Claude Code 中运行 `/hooks` 可以看到插件的六个 hook。
+
+## 更新
+
+```bash
+claude plugin marketplace update claude-autopilot-hooks
+claude plugin update autopilot@claude-autopilot-hooks
+```
+
+然后重启 Claude Code 或运行 `/reload-plugins`：在此之前，已经打开的对话仍使用旧版本。变更内容见 [CHANGELOG.md](CHANGELOG.md)。
+
+## 卸载
+
+```text
+/plugin uninstall autopilot@claude-autopilot-hooks
+```
+
+如果也想删除状态和日志，再删除 `~/.claude/autopilot/`。
+
+## 开发
+
+```bash
+python -m unittest discover -s tests -v
+claude plugin validate .
+```
+
+整个引擎是一个只用标准库的文件：`plugins/autopilot/scripts/autopilot.py`。CI 在 Linux、macOS 和 Windows 上用 Python 3.13 运行测试，并在 Linux 上用 Python 3.9 运行。
+
+## 许可证
+
+MIT

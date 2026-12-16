@@ -1,13 +1,33 @@
-# Autopilot for Claude Code
+# Autopilot for Claude Code: keep Claude working while you sleep
 
-[Русская версия](README.ru.md)
+[![CI](https://github.com/igorsaevets/claude-autopilot-hooks/actions/workflows/ci.yml/badge.svg)](https://github.com/igorsaevets/claude-autopilot-hooks/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-d97757.svg)](#install)
+[![Python 3.9+, no dependencies](https://img.shields.io/badge/python-3.9%2B%20%C2%B7%20no%20dependencies-brightgreen.svg)](#install)
 
-Tell a chat "work until 11 am" and leave. The `autopilot` plugin keeps that one chat going until the deadline: after
-every reply it sends the next "continue", lets compaction happen between turns instead of in the middle of one, waits
-out API errors and usage limits, and stops when the work is done, when it needs you, or when time is up.
+**English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
+
+**The pain.** A Claude plan refills on a clock, with a session limit every five hours and a weekly limit, and what you
+don't use before a reset is gone ([how Claude usage limits work](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)).
+At night the allowance sits idle while the project's backlog waits for someone to type "continue". **The value.** The
+subscription you already pay for turns into finished work while you sleep, and in the morning you read one summary
+instead of every reply. **The solution.** Type `/autopilot until 7am` and go to bed. The plugin keeps that one chat
+working: it answers every stop with the next "continue, decide for yourself", carries the task through context
+compaction, waits out usage limits and API errors, and stops at 7:00, when the work is done, or when it really needs
+you.
+
+<div itemscope itemtype="https://schema.org/SoftwareApplication">
+
+<span itemprop="description"><strong itemprop="name">Autopilot for Claude Code</strong> is a free, open-source plugin
+for Anthropic's Claude Code that keeps one chat working unattended until a deadline set in that chat. It is six Claude
+Code hooks and one standard-library Python file that run on your computer (<span itemprop="operatingSystem">Windows,
+macOS and Linux</span>) and send nothing over the network.</span> License:
+<a itemprop="license" href="https://github.com/igorsaevets/claude-autopilot-hooks/blob/main/LICENSE">MIT</a>.
+
+</div>
 
 ```text
-/autopilot until 11am migrate the billing module and make all tests pass
+/autopilot until 7am work through BACKLOG.md item by item; decide for yourself, don't wait for me
 ```
 
 Every setting belongs to the chat it was given in. Two chats in the same project can run with different deadlines, or
@@ -47,8 +67,8 @@ lists what to fix.
 
 **Requirements**
 
-- Claude Code with plugin support. The usage-limit and error waiting needs the `StopFailure` hook, which works in
-  interactive sessions.
+- Claude Code with plugin support; tested on Claude Code 2.1.335 (December 2026). The usage-limit and error waiting
+  needs the `StopFailure` hook, which works in interactive sessions.
 - Python 3.9 or newer on `PATH` as `python3`, `python` or `py -3`. No packages are installed. To use a specific
   interpreter, set `AUTOPILOT_PYTHON=/path/to/python`.
 - Windows: Git for Windows, which Claude Code uses to run hooks. Named time zones such as `PT` also need
@@ -72,7 +92,8 @@ hours`, `in 45 minutes`, a full ISO time such as `2026-12-16T11:00-08:00`, a tim
 `09:00 +03:00`) or a zone (`11am PT`, `11:00 Europe/Berlin`). Russian works too: «до 11 утра», «до 2 дня», «на 2
 часа», «через 30 минут», «завтра в 9», «пока не остановлю». A number on its own is a clock time: `/autopilot 11` means
 until 11:00. Followed by a task, a bare number is read as part of the task, so write `until 11` or `11:00` there. A
-time that has already passed today means tomorrow. Deadlines more than 30 days out are refused.
+time that has already passed today means tomorrow. Deadlines more than 30 days out are refused. The task itself can be
+in any language.
 
 You can also ask in plain words: "keep working on this until 6 pm, I'm going out". Claude arms the autopilot through
 the plugin's skill, using the command line:
@@ -204,7 +225,7 @@ clone of that project, so it cannot run commands or read files elsewhere: there,
 autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On Windows the command runs through
 `cmd.exe`, for example a PowerShell one-liner or `curl` to a chat webhook.
 
-## Compared with built-in features
+## Autopilot vs /goal, /loop, Ralph Wiggum and built-in auto-continue
 
 - [`/goal`](https://code.claude.com/docs/en/goal) keeps Claude working until a condition is met; after every turn a
   model checks the condition. Choose it when "done" can be judged from the conversation. Choose the autopilot when the
@@ -213,8 +234,72 @@ autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On W
   the turn after it ends, and their instructions would mix.
 - [`/loop`](https://code.claude.com/docs/en/commands) runs a prompt again on an interval, such as checking a deploy
   every 5 minutes. The autopilot continues one piece of work turn after turn.
-- Claude Code's own retries cover short network errors inside a request. The autopilot handles a turn that has already
-  failed: it waits, then wakes the chat.
+- [Ralph Loop](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/ralph-loop) (`/ralph-loop`, in
+  Anthropic's official plugin marketplace) is Geoffrey Huntley's [Ralph Wiggum technique](https://ghuntley.com/ralph/)
+  as a plugin: a Stop hook feeds the same prompt back after every turn, until a completion phrase or an iteration cap.
+  The autopilot continues through the Stop hook too, but it stops at a clock time, sends a continuation or the next
+  queued prompt instead of the same prompt, and also times compaction and waits out errors.
+- Since Claude Code 2.1.234, an interactive session signed in with a claude.ai plan waits for a usage limit to reset
+  and then continues the interrupted task by itself ([Wait for a usage limit to
+  reset](https://code.claude.com/docs/en/interactive-mode#wait-for-a-usage-limit-to-reset); setting
+  `autoContinueAtUsageLimit`, on by default; it stops after three automatic continuations without a prompt from you).
+  It picks up a task that a limit cut off, not a reply that simply ended. Claude Code's own retries cover short network
+  errors inside a request. The autopilot continues after every reply until your deadline, and after a failed turn it
+  waits and wakes the chat itself.
+
+## FAQ
+
+### How do I keep Claude Code working overnight while I sleep?
+
+Install the plugin, allow the tools the task needs (see [Permissions](#permissions)), type
+`/autopilot until 7am <task>` and leave the chat open with the computer awake. The chat continues turn after turn. At
+7:00 it gets one last turn to reach a safe point and write a summary, and then the autopilot turns itself off.
+
+### How do I stop Claude Code from pausing to ask whether to continue?
+
+While the autopilot is on, its `Stop` hook answers every finished turn with the next continuation: the deadline, the
+time left, the task and the rule "don't ask questions, decide". The run ends at the deadline, when the model writes
+`AUTOPILOT: DONE` or `AUTOPILOT: BLOCKED <what it needs>`, or after three turns in a row without progress.
+
+### Does the autopilot survive auto-compact?
+
+Yes. Claude Code still compacts the context when it fills up. The plugin moves that moment to the end of a turn, and
+after the compaction it tells the model that the autopilot is on and what it is working on. See
+[Compaction](#compaction).
+
+### What happens when the five-hour or weekly usage limit runs out?
+
+Claude Code 2.1.234 and later can wait for a claude.ai usage limit to reset and continue the interrupted task on its
+own (on by default). The autopilot has its own wait as well: it reads the reset time from the error message when it
+has one, waits, and then wakes the chat to go on. It waits up to 6 hours (`limit_poll_hours`) and never past your
+deadline. A limit that resets later turns the autopilot off, and your next message turns it back on. Waiting needs an
+interactive session.
+
+### Can each chat have its own deadline?
+
+Yes. Settings are stored per chat (per `session_id`): "until 11am" in one chat never reaches another chat, even in the
+same project.
+
+### Does it work on Windows, macOS and Linux?
+
+Yes. CI runs the tests on all three. On Windows, Claude Code runs hooks through Git for Windows, so that must be
+installed.
+
+### Does it send my code anywhere?
+
+No. The plugin makes no network calls of its own; its state and logs stay in `~/.claude/autopilot/`. A
+`notify_command` you configure runs whatever you put in it. Claude Code itself talks to Anthropic as it always does.
+
+### How much does it cost?
+
+The plugin is free (MIT). Every continued turn is an ordinary Claude Code turn, so it counts against your Claude plan
+or your API bill. A nearer deadline or a lower `max_turns` caps it.
+
+### Is it safe to leave it running?
+
+It cannot approve permission prompts: anything you did not allow in advance stops the run until you come back. The
+hard stops are the deadline, 200 continuations per arming, three turns without progress, and errors that need you;
+"forever" means 24 hours. Hooks fail open: if the plugin itself fails, the chat behaves as if it were not installed.
 
 ## Limits
 
@@ -225,6 +310,10 @@ autopilot\""`. Linux: `notify-send "Claude autopilot" "$AUTOPILOT_REASON"`. On W
 - Claude Code stops honouring a Stop hook after 8 continuations in a row without a tool call. The no-progress check
   stops the autopilot before that.
 - A permission prompt stalls the run (see Permissions).
+- Deadlines are read in English and Russian only. A task can be in any language, but a deadline such as «到早上7点»
+  is not recognised: the whole line becomes the task and the default deadline (`default_hours`, 8 h) applies.
+- Claude Code's built-in wait for a usage limit and the autopilot's own wait react to the same limit. How the two
+  combine has not been tested yet.
 
 ## Troubleshooting
 

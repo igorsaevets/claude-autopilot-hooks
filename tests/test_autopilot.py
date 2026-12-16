@@ -166,10 +166,21 @@ class SplitWhenTask(unittest.TestCase):
                                  ("завтра в 9 -- перепиши парсер", "clock", "перепиши парсер"),
                                  ("forever", "forever", ""), ("пока не остановлю", "forever", ""),
                                  ("2026-12-16T11:00+03:00", "date", ""), ("11:00 UTC+3", "clock", ""),
-                                 ("до 2 дня", "clock", ""), ("в 9 вечера", "clock", ""), ("на 2 дня", "duration", "")):
+                                 ("до 2 дня", "clock", ""), ("в 9 вечера", "clock", ""), ("на 2 дня", "duration", ""),
+                                 ("until 7am work through BACKLOG.md item by item; decide for yourself, don't wait for me",
+                                  "clock", "work through BACKLOG.md item by item; decide for yourself, don't wait for me"),
+                                 ("до 7 утра бери задачи из BACKLOG.md по одной; решай сам, меня не жди",
+                                  "clock", "бери задачи из BACKLOG.md по одной; решай сам, меня не жди"),
+                                 ("until 7am 按顺序完成 BACKLOG.md 里的任务；自己做决定，不用等我",
+                                  "clock", "按顺序完成 BACKLOG.md 里的任务；自己做决定，不用等我"),
+                                 ("3h 修复不稳定的测试", "duration", "修复不稳定的测试"),
+                                 ("tomorrow 9am -- 重构解析器", "clock", "重构解析器")):
             t, k, rest, err = self.split(text)
             self.assertIsNone(err, text)
             self.assertEqual((k, rest), (kind, task), text)
+        # The READMEs' Limits say a Chinese deadline is not read: the whole line is the task, the default deadline applies.
+        t, k, rest, err = self.split("到早上7点 修复测试")
+        self.assertEqual((err, k, rest), (None, "default", "到早上7点 修复测试"))
         if has_zone("Europe/Moscow"):
             for text in ("11:00 MSK", "9am Europe/Berlin", "11am PT"):
                 t, k, rest, err = self.split(text)

@@ -1,6 +1,6 @@
 {
   "name": "claude-autopilot-hooks",
-  "description": "Autopilot for Claude Code: a chat keeps working on its own until the deadline you give it.",
+  "description": "Autopilot for Claude Code: keep a chat working unattended until the deadline you give it, overnight included.",
   "owner": {
     "name": "Igor Saevets",
     "url": "https://github.com/igorsaevets"
@@ -9,7 +9,9 @@
     {
       "name": "autopilot",
       "source": "./plugins/autopilot",
-      "description": "Keep a chat working until a per-chat deadline: continues turns, compacts at turn boundaries, waits out API errors and usage limits, stops on DONE or BLOCKED."
+      "description": "Keep Claude Code working while you sleep: /autopilot until 7am continues the chat after every reply until the deadline, survives auto-compact, waits out usage limits and API errors, and stops on DONE or BLOCKED. Settings per chat.",
+      "category": "productivity",
+      "tags": ["autopilot", "unattended", "overnight", "auto-continue", "deadline", "usage-limits", "auto-compact", "stop-hook", "hooks"]
     }
   ]
 }
