@@ -224,9 +224,9 @@ def _duration(body, days_word_ok):
         return special[body]
     total, pos = 0, 0
     units = [(k, pat, sec) for k, pat, sec in _UNITS]
-    token = re.compile(r"\s*(?:and\s+|и\s+|,\s*)?(\d+(?:[.,]\d+)?)\s*(%s)(?![a-zа-яё])" % "|".join(p for _, p, _ in units))
+    step = re.compile(r"\s*(?:and\s+|и\s+|,\s*)?(\d+(?:[.,]\d+)?)\s*(%s)(?![a-zа-яё])" % "|".join(p for _, p, _ in units))
     while pos < len(body):
-        m = token.match(body, pos)
+        m = step.match(body, pos)
         if not m:
             return None
         unit = m.group(2)
