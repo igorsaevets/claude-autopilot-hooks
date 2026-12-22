@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.1 - 2026-12-22
+
+A final answer that ends with `AUTOPILOT: DONE` while its "Needed from you" still asks for something no longer ends the
+run as finished.
+
+- 1.1.0 handles a final answer whose "Needed from you" asks for something as a question, but the Stop hook checked the
+  `DONE` marker first, and the answer format puts a marker on the last line of every final answer. So an answer that
+  ended with `AUTOPILOT: DONE` and asked for a `sudo` install, a 2FA code or a decision ended the run as finished:
+  `autopilot status` and `notify_command` said "done", the note on how to turn it on again offered no `resume`, and the
+  time left before the deadline went unused.
+- Such an answer now gets the one more turn of a question, and the continuation says why the run goes on. The same
+  answer after that turn ends the run as `BLOCKED`, with what is needed as the reason, without a second opinion. Past
+  the deadline, while background work runs, with `"second_opinion": false` or with no continuation left, it ends that
+  way at once.
+- A `DONE` whose "Needed from you" is "nothing", or that comes without the two-halves answer, finishes the run as
+  before, and `DONE` still wins over an `AUTOPILOT: QUESTION` line in the same reply.
+- The rules sent to Claude, and the skill, now say that `AUTOPILOT: DONE` is for a finished task that needs nothing
+  from the user.
+
 ## 1.1.0 - 2026-12-22
 
 Final answers in a fixed two-halves format, and a second opinion instead of a stop when Claude has a question nobody

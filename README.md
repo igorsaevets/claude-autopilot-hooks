@@ -114,7 +114,8 @@ autopilot off
 - **The model says it is done or stuck.** A reply that ends with the line `AUTOPILOT: DONE` finishes the run. A reply
   that ends with `AUTOPILOT: BLOCKED <what is needed>` stops it until you come back. The markers count only in the last
   lines of a reply and outside code blocks and `>` quotes, so a quoted marker does not stop it. A question the model
-  cannot settle does not stop it at once: see [Questions and the second opinion](#questions-and-the-second-opinion).
+  cannot settle does not stop it at once, and neither does a DONE whose "Needed from you" still asks you for
+  something: see [Questions and the second opinion](#questions-and-the-second-opinion).
 - **No progress.** Three continued turns in a row without one successful tool call (`no_progress_cap`).
 - **Budget.** 200 continuations per arming (`max_turns`).
 - **The queue is empty**, in queue mode (below).
@@ -154,8 +155,8 @@ one-line reminder in each continuation. `"answer_format": false` turns it off.
 ## Questions and the second opinion
 
 When Claude hits a decision it cannot settle from the code, the docs or the task, it ends its reply with
-`AUTOPILOT: QUESTION <the question>`. A final answer whose "Needed from you" asks for something counts the same way.
-The run does not stop:
+`AUTOPILOT: QUESTION <the question>`. A final answer whose "Needed from you" asks for something counts the same way,
+even when it ends with `AUTOPILOT: DONE`. The run does not stop:
 
 1. **One more turn.** Claude works on whatever does not depend on the answer, in case you come back. A message from
    you closes the question. Something only you can do (a password, 2FA, a payment, a signature, an irreversible step)
@@ -165,6 +166,12 @@ The run does not stop:
    read the project's files, cannot change anything, and answer independently.
 3. **Claude decides**, never takes a step either reviewer calls unsafe or irreversible, names the decision and both
    verdicts under "Decided on my own" in its final answer, and goes on.
+
+A DONE whose "Needed from you" still asks for something gets that one more turn and no second opinion: the same answer
+after it ends the run as `BLOCKED`, with what is needed as the reason. Past the deadline, while background work runs,
+or with `"second_opinion": false`, such an answer ends the run that way at once. `autopilot status`, `notify_command`
+and the note on how to turn it on again then say that the run needs you, not that it finished, and `resume` goes on
+until the same deadline once you have done your part.
 
 At most 3 second opinions per arming (`opinion_max`); past that a question stops the run. A reviewer whose model your
 account cannot use (an `availableModels` list, a provider without Opus 4.6 or 4.7) is skipped, and Claude decides with

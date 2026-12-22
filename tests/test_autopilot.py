@@ -1457,6 +1457,59 @@ class QuestionFlow(Settings):
         self.stop(msg="AUTOPILOT: QUESTION Which one?\nAUTOPILOT: BLOCKED need the API key")
         self.assertEqual(self.state()["status"], "blocked")
 
+    # 1.1.1: a two-halves final answer that ends with DONE while its «Needed from you» still asks for something
+    DONE_NEED = ("# T3 - the installer\n▶ Следующий промт: `p.md`\n**Нужно от тебя:**\n1. **Что сделать.** Поставить "
+                 "одной командой:\n```bash\nsudo bash install.sh\n```\n2. **Зачем.** Вдвое быстрее.\n\nAUTOPILOT: DONE")
+
+    def test_done_that_needs_the_user_is_not_finished(self):
+        self.arm()
+        code, data, out, err = self.stop(msg=self.DONE_NEED)
+        st = self.state()
+        self.assertEqual((st["status"], st["question"]["stage"], st["turns"]), ("on", "grace", 1))
+        self.assertIn(ap.DONE_NEED_TEXT, data["reason"])
+        self.assertIn("Что сделать", data["reason"])
+        self.assertIn("AUTOPILOT: BLOCKED", data["reason"])
+        self.assertIn("the same DONE answer then stops the run as BLOCKED", ap.status_text(st, ap.utcnow()))
+        # the same answer after that turn ends the run as BLOCKED with what is needed: no second opinion for it
+        code, data, out, err = self.stop(msg=self.DONE_NEED)
+        st = self.state()
+        self.assertEqual(st["status"], "blocked")
+        self.assertIn("Что сделать", st["stop_reason"])
+        self.assertIn("needs you", data["systemMessage"])
+        self.assertEqual(st.get("opinions_used", 0), 0)
+        self.assertNotIn("question", st)
+        # BLOCKED, not done: resume goes on until the same deadline, and such an answer gets its one more turn again
+        self.assertIn("resume", ap.rearm_note(st, ap.utcnow()))
+        code, out, err = self.cli("resume", "--session", "S1")
+        self.assertEqual(code, 0, err)
+        self.stop(msg=self.DONE_NEED)
+        self.assertEqual((self.state()["status"], self.state()["question"]["stage"]), ("on", "grace"))
+
+    def test_done_that_needs_the_user_can_still_finish(self):
+        self.arm()
+        self.stop(msg=self.DONE_NEED)
+        self.stop(msg="# T3\n▶ Следующий промт: нет - всё сделано\n**Нужно от тебя:** ничего.\n\nAUTOPILOT: DONE")
+        self.assertEqual(self.state()["status"], "done")
+        self.arm()
+        self.stop(msg="# T\n▶ Next prompt: none - the task is closed\n**Needed from you:** nothing.\n\nAUTOPILOT: DONE")
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_done_that_needs_the_user_with_no_turn_to_give_is_blocked(self):
+        need = "# T\n▶ x\n**Needed from you:** the 2FA code from your phone\n\nAUTOPILOT: DONE"
+        self.arm()
+        self.patch(until=iso(now() - dt.timedelta(minutes=1)))      # past the deadline: no wrap-up after it
+        code, data, out, err = self.stop(msg=need)
+        self.assertNotIn("decision", data or {})
+        self.assertEqual(self.state()["status"], "blocked")
+        self.assertIn("2FA code", self.state()["stop_reason"])
+        self.arm()
+        self.stop(msg=need, background_tasks=[{"id": "b1"}])        # markers count with background work
+        self.assertEqual(self.state()["status"], "blocked")
+        self.user_config({"second_opinion": False})                 # a question stops the run at once
+        self.arm()
+        self.stop(msg=need)
+        self.assertEqual(self.state()["status"], "blocked")
+
     def test_background_work_comes_first(self):
         self.arm()
         code, data, out, err = self.stop(msg=self.Q, background_tasks=[{"id": "b1"}])

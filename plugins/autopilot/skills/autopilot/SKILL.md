@@ -38,7 +38,9 @@ deadline the user meant is ambiguous (11 in the morning or at night?), pick the 
 ## 2. While it is on
 
 - The user is away. Do not stop to ask and do not use AskUserQuestion: decide, and write down what you decided.
-- When the whole task is finished, end your reply with the line `AUTOPILOT: DONE`.
+- When the whole task is finished and nothing is needed from the user, end your reply with the line `AUTOPILOT: DONE`.
+  A DONE whose «Needed from you» still asks for something is not finished: the plugin gives one more turn, and the
+  same answer again ends the run as BLOCKED.
 - When only the user can unblock you (a password, 2FA, a payment, a signature, an irreversible step you must not take
   alone), end with `AUTOPILOT: BLOCKED <what you need>`.
 - A hard decision you cannot settle from the code, the docs or the task: end with `AUTOPILOT: QUESTION <the question in
