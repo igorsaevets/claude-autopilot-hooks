@@ -25,7 +25,7 @@ import tempfile
 import time
 import traceback
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DEFAULTS = {
@@ -144,11 +144,12 @@ HELP_CMDS = {"help", "-h", "--help", "помощь", "справка", "usage"}
 ARM_WORDS = {"on", "start", "enable", "вкл", "включи", "включить", "запусти", "go"}
 
 RULES = ("Rules while the user is away: do not stop to ask and do not call AskUserQuestion - decide, and say what you "
-         "decided. When the whole task is finished, end your reply with the line `AUTOPILOT: DONE`. If only the user "
-         "can unblock you (a password, 2FA, a payment, a signature, an irreversible step you must not take alone), end "
-         "with `AUTOPILOT: BLOCKED <what you need>`.%s Waiting for a long job? Run it in the background "
-         "(run_in_background or Monitor): a turn that ends while background work runs is not continued, and the job's "
-         "notification wakes the chat. Compaction is handled for you: never stop to ask for /compact.")
+         "decided. When the whole task is finished and nothing is needed from the user, end your reply with the line "
+         "`AUTOPILOT: DONE`. If only the user can unblock you (a password, 2FA, a payment, a signature, an "
+         "irreversible step you must not take alone), end with `AUTOPILOT: BLOCKED <what you need>`.%s Waiting for a "
+         "long job? Run it in the background (run_in_background or Monitor): a turn that ends while background work "
+         "runs is not continued, and the job's notification wakes the chat. Compaction is handled for you: never stop "
+         "to ask for /compact.")
 QUESTION_RULE = (" Only a hard decision you cannot settle from the code, the docs or the task may end your reply with "
                  "`AUTOPILOT: QUESTION <the question in one line>`: the chat works one more turn in case the user "
                  "answers, then two reviewer sub-agents give a second opinion and you decide.")
@@ -161,6 +162,9 @@ QUESTION_TEXT = ("Your reply asks the user: «%s». The user is away and has not
                  "what you decided, and go on. If it is still open when this turn ends, end your reply with the line "
                  "`AUTOPILOT: QUESTION <the question in one line>`: the plugin then asks two reviewer sub-agents for a "
                  "second opinion.")
+# 1.1.1: put before QUESTION_TEXT when the reply that asks also said AUTOPILOT: DONE.
+DONE_NEED_TEXT = ("Your reply ends with `AUTOPILOT: DONE`, but its «Needed from you» still asks the user for "
+                  "something, so the run is not finished yet. Write «nothing» there only when it is true.")
 OPINION_TEXT = ("Your question is still open after one more turn, and the user has not answered: «%s». Get a "
                 "second opinion now instead of waiting:\n"
                 "1. If only the user can do it (a password, 2FA, a payment, a signature, a physical device, an "
@@ -1196,7 +1200,10 @@ def continuation(st, cfg, kind, now, prompt=None):
                      "a short summary of what is done and what is left%s, and end your reply with the line "
                      "`AUTOPILOT: DONE`." % (" (and update the queue file)" if st.get("queue_path") else ""))
     elif kind == "question":
-        parts.append(QUESTION_TEXT % (st.get("question") or {}).get("text", "?"))
+        q = st.get("question") or {}
+        if q.get("via") == "done":
+            parts.append(DONE_NEED_TEXT)
+        parts.append(QUESTION_TEXT % q.get("text", "?"))
     elif kind == "opinion":
         parts.append(OPINION_TEXT % (((st.get("question") or {}).get("text", "?"),) + OPINION_AGENTS))
     else:
@@ -1237,10 +1244,11 @@ def status_text(st, now=None):
                      % (local_label(parse_iso(st["stalled_at"]), now), st.get("stalled_msg") or ""))
     q = st.get("question")
     if q and st.get("status") == "on":
+        step = ("second opinion asked" if q.get("stage") == "opinion"
+                else "one more turn; the same DONE answer then stops the run as BLOCKED" if q.get("via") == "done"
+                else "one more turn before a second opinion")
         lines.append("  question %s (asked %s; %s)" % (q.get("text") or "?", local_label(parse_iso(q.get("asked_at")),
-                                                                                         now),
-                                                      "second opinion asked" if q.get("stage") == "opinion"
-                                                      else "one more turn before a second opinion"))
+                                                                                         now), step))
     if st.get("opinions_used"):
         lines.append("  opinions %s second opinion(s) asked in this run" % st["opinions_used"])
     if st.get("status") != "on" and st.get("stop_reason"):
@@ -1272,23 +1280,33 @@ def hook_stop(inp):
     background = bool(inp.get("background_tasks") or inp.get("session_crons"))
     msg = inp.get("last_assistant_message") or ""
     end = tail_lines(msg)
+    handoff = is_handoff(msg)
+    need = handoff_need(msg) if handoff else ""
+    until = parse_iso(st.get("until"))
+    via = None
     if MARK_DONE.search(end):
-        return finish(st, cfg, "done", "the model reported AUTOPILOT: DONE")
+        if not need:
+            return finish(st, cfg, "done", "the model reported AUTOPILOT: DONE")
+        # 1.1.1: the answer says DONE, yet its «Needed from you» asks the user for something, so the work is not
+        # finished. It gets the one more turn of a question; with no turn left to give, it ends as BLOCKED, not "done".
+        if (st.get("question") or not cfg["second_opinion"] or background or (until and now >= until)
+                or int(st.get("turns", 0)) >= int(st.get("max_turns") or cfg["max_turns"])):
+            st.pop("question", None)      # its one more turn is used up: a resume starts clean
+            return finish(st, cfg, "blocked", "AUTOPILOT: DONE, but the final answer asks the user: %s" % need[:300])
+        via = "done"
     b = MARK_BLOCKED.search(end)
     if b:
         return finish(st, cfg, "blocked", (b.group(1).strip() or "no reason given")[:300])
     q = MARK_QUESTION.search(end)
     question = (q.group(1).strip().strip("*_`").strip() or "(see the reply)") if q else None
     asker = "the model asks the user"
-    if is_handoff(msg):
-        need = handoff_need(msg)
+    if handoff:
         if need and not question:
             question, asker = need, "the final answer asks the user"
         if not question and NO_NEXT.search(msg):
             return finish(st, cfg, "done", "the final answer says there is no next prompt")
     if question and not cfg["second_opinion"]:
         return finish(st, cfg, "blocked", "%s: %s" % (asker, question[:300]))
-    until = parse_iso(st.get("until"))
     if until and now >= until:
         if background:
             return finish(st, cfg, "off", "deadline reached (%s); background work or a scheduled task was still "
@@ -1303,7 +1321,7 @@ def hook_stop(inp):
         save_state(st)
         log(sid, "stop-allow", why="background work or a scheduled wakeup will resume the chat")
         return 0
-    step = question_step(st, cfg, question, now)
+    step = question_step(st, cfg, question, now, via=via)
     if step is not None:
         return step
     since = parse_iso(st.get("last_continue_at"))
@@ -1342,10 +1360,11 @@ def hook_stop(inp):
     return _continue(st, cfg, "continue", now)
 
 
-def question_step(st, cfg, question, now):
+def question_step(st, cfg, question, now, via=None):
     """1.1.0. A reply that ends with AUTOPILOT: QUESTION (or a final answer whose «Needed from you» asks for something)
     gets one more turn, in case the user answers; still open at the end of that turn, it goes to two reviewer
-    sub-agents. Any message from the user closes it (hook_prompt). None when there is nothing to do at this Stop."""
+    sub-agents. Any message from the user closes it (hook_prompt). None when there is nothing to do at this Stop.
+    via="done": the answer also said AUTOPILOT: DONE, and the extra turn is told why the run goes on."""
     pend = st.get("question")
     if pend and pend.get("stage") == "grace" and question:
         pend.update(stage="opinion", text=question[:500], opinion_at=iso(now))
@@ -1360,7 +1379,9 @@ def question_step(st, cfg, question, now):
         return finish(st, cfg, "blocked", "the model asks the user: %s (no second opinion left in this run: %d of %d "
                                           "used)" % (question[:300], used, int(cfg["opinion_max"])))
     st["question"] = {"text": question[:500], "asked_at": iso(now), "stage": "grace"}
-    log(st.get("session_id"), "question", question=question[:200])
+    if via:
+        st["question"]["via"] = via
+    log(st.get("session_id"), "question", question=question[:200], via=via)
     run_notify(cfg, st, "question", question[:300])
     return _continue(st, cfg, "question", now)
 
