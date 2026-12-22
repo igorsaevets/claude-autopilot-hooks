@@ -277,16 +277,20 @@ class HookCase(unittest.TestCase):
         self.transcript = os.path.join(self.tmp, "transcript.jsonl")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("CLAUDE_", "AUTOPILOT_"))}
+        # An empty Claude config folder: the tests never read the real ~/.claude (its reinforcing prompt, settings).
+        self.claude_dir = os.path.join(self.tmp, "claude-config")
         self.env.update({"AUTOPILOT_HOME": self.home, "AUTOPILOT_NO_SLEEP": "1", "CLAUDE_PROJECT_DIR": self.project,
-                         "PYTHONIOENCODING": "utf-8"})
-        self._old_home = os.environ.get("AUTOPILOT_HOME")
+                         "CLAUDE_CONFIG_DIR": self.claude_dir, "PYTHONIOENCODING": "utf-8"})
+        self._old_env = {k: os.environ.get(k) for k in ("AUTOPILOT_HOME", "CLAUDE_CONFIG_DIR")}
         os.environ["AUTOPILOT_HOME"] = self.home
+        os.environ["CLAUDE_CONFIG_DIR"] = self.claude_dir
 
     def tearDown(self):
-        if self._old_home is None:
-            os.environ.pop("AUTOPILOT_HOME", None)
-        else:
-            os.environ["AUTOPILOT_HOME"] = self._old_home
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- running
@@ -534,6 +538,15 @@ class StopHook(HookCase):
         self.assertEqual(data["decision"], "block")
         code, data, out, err = self.stop(msg="# T1\n▶ Следующий промт: нет - всё сделано\n**Нужно от тебя:** ничего.")
         self.assertEqual(self.state()["status"], "done")
+        # 1.1.0: a final answer that needs the user is a question - one more turn, then a second opinion ...
+        self.arm()
+        code, data, out, err = self.stop(msg="# T2\n▶ x\n**Нужно от тебя:**\n1. **Что сделать** - введи код")
+        self.assertEqual(self.state()["status"], "on")
+        self.assertEqual(self.state()["question"]["stage"], "grace")
+        self.assertIn("AUTOPILOT: BLOCKED", data["reason"])          # ... and a code only the user has is a blocker
+        # ... unless the user turned the second opinion off: then it stops at once, as before
+        with open(os.path.join(self.home, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"second_opinion": False}, f)
         self.arm()
         code, data, out, err = self.stop(msg="# T2\n▶ x\n**Нужно от тебя:**\n1. **Что сделать** - введи код")
         self.assertEqual(self.state()["status"], "blocked")
@@ -1274,6 +1287,243 @@ class RearmHint(HookCase):
     def test_a_chat_that_never_had_it_keeps_its_short_note(self):
         self.assertIn("`autopilot` skill", self.note(REARM_RU, sid="S9"))
         self.assertEqual(self.note("please refactor the parser", sid="S9"), "")
+
+
+def ctx_of(data):
+    return ((data or {}).get("hookSpecificOutput") or {}).get("additionalContext", "")
+
+
+class Settings(HookCase):
+    def user_config(self, data):
+        os.makedirs(self.home, exist_ok=True)
+        with open(os.path.join(self.home, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+
+class AnswerFormat(Settings):
+    """1.1.0: while the autopilot is on, final answers follow the two-halves format (format/answer-format.md)."""
+    DEFAULT_MARK = "Research the topic on the web."
+
+    def own_block(self, text, path=None):
+        path = path or os.path.join(self.claude_dir, "reference", "reinforcing-prompt.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("Intro the plugin must not copy.\n\n```text\n%s\n```\n\nTail.\n" % text)
+        return path
+
+    def test_slash_arming_carries_the_format(self):
+        ctx = ctx_of(self.arm())
+        for s in ("FOR AI", "FOR THE USER", "Needed from you", self.DEFAULT_MARK, "AUTOPILOT: QUESTION",
+                  "The task: fix the parser"):
+            self.assertIn(s, ctx)
+        self.assertLess(ap.utf16_len(ctx), 10000)        # Claude Code cuts a hook's context at 10,000 characters
+        self.assertTrue(self.state()["format_sent"])
+
+    def test_a_long_task_still_fits(self):
+        ctx = ctx_of(self.arm(args="2h " + "refactor the parser module " * 800))
+        self.assertIn("FOR THE USER", ctx)
+        self.assertIn("the rest is in the user's message", ctx)
+        self.assertLess(ap.utf16_len(ctx), 10000)
+
+    def test_the_users_own_block_wins(self):
+        self.own_block("MY-OWN-BLOCK: read the memory first.")
+        ctx = ctx_of(self.arm())
+        self.assertIn("MY-OWN-BLOCK", ctx)
+        self.assertNotIn("Intro the plugin must not copy", ctx)     # only the ```text fence is taken
+        self.assertNotIn(self.DEFAULT_MARK, ctx)
+
+    def test_a_long_own_block_is_named_by_its_path(self):
+        path = self.own_block("LONG-BLOCK " + "x" * 5000)
+        ctx = ctx_of(self.arm())
+        self.assertNotIn("LONG-BLOCK", ctx)
+        self.assertIn(path, ctx)
+        self.assertLess(ap.utf16_len(ctx), 10000)
+
+    def test_reinforcing_file_setting(self):
+        self.user_config({"reinforcing_file": self.own_block("FROM-CONFIG", path=os.path.join(self.tmp, "mine.md"))})
+        self.assertIn("FROM-CONFIG", ctx_of(self.arm()))
+        # a project's own config may not point outside the project
+        outside = self.own_block("OUTSIDE-BLOCK", path=os.path.join(self.tmp, "outside.md"))
+        os.unlink(os.path.join(self.home, "config.json"))
+        os.makedirs(os.path.dirname(ap.project_config_path(self.project)), exist_ok=True)
+        with open(ap.project_config_path(self.project), "w", encoding="utf-8") as f:
+            json.dump({"reinforcing_file": outside}, f)
+        self.assertNotIn("OUTSIDE-BLOCK", ctx_of(self.arm(sid="S2")))
+        self.assertIn("reinforcing_file", ap.project_overrides_refused(self.project))
+
+    def test_cli_on_prints_it_and_the_first_continuation_repeats_it(self):
+        code, out, err = self.cli("on", "2h", "--goal", "ship it", "--session", "S1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("FOR THE USER", out)                 # the model that ran it reads it in the same turn
+        self.assertFalse(self.state()["format_sent"])     # ... but a person may have run it: the turn after repeats it
+        code, data, out, err = self.stop()
+        self.assertIn("KEY FILE PATHS", data["reason"])
+        self.assertTrue(self.state()["format_sent"])
+        code, data, out, err = self.stop()
+        self.assertNotIn("KEY FILE PATHS", data["reason"])
+        self.assertIn("two-halves answer format", data["reason"])
+
+    def test_after_slash_arming_continuations_carry_a_reminder(self):
+        self.arm()
+        code, data, out, err = self.stop()
+        self.assertNotIn("KEY FILE PATHS", data["reason"])
+        self.assertIn("two-halves answer format", data["reason"])
+
+    def test_a_compaction_brings_it_back(self):
+        self.arm()
+        code, data, out, err = self.hook("sessionstart", source="compact")
+        ctx = ctx_of(data)
+        self.assertIn("FOR THE USER", ctx)
+        self.assertLess(ap.utf16_len(ctx), 10000)
+        self.assertTrue(self.state()["format_sent"])
+
+    def test_a_task_typed_after_a_bare_slash_gets_it_once(self):
+        self.arm(args="2h")
+        self.assertFalse(self.state()["format_sent"])
+        code, data, out, err = self.prompt("fix the parser")
+        self.assertIn("FOR THE USER", ctx_of(data))
+        code, data, out, err = self.prompt("also the lexer")
+        self.assertIn("AUTOPILOT is ON", ctx_of(data))
+        self.assertNotIn("FOR THE USER", ctx_of(data))
+
+    def test_off_switch(self):
+        self.user_config({"answer_format": False})
+        self.assertNotIn("FOR THE USER", ctx_of(self.arm()))
+        code, data, out, err = self.stop()
+        self.assertNotIn("two-halves", data["reason"])
+        code, out, err = self.cli("on", "2h", "--session", "S2")
+        self.assertNotIn("FOR THE USER", out)
+
+
+class QuestionFlow(Settings):
+    """1.1.0: a question the user leaves unanswered gets one more turn, then a second opinion from two reviewers."""
+    Q = "Looked at both stores.\n\nAUTOPILOT: QUESTION Keep SQLite or move to Postgres?"
+
+    def test_one_more_turn_then_a_second_opinion(self):
+        self.arm()
+        code, data, out, err = self.stop(msg=self.Q)
+        st = self.state()
+        self.assertEqual((st["status"], st["question"]["stage"]), ("on", "grace"))
+        self.assertIn("Keep SQLite or move to Postgres?", data["reason"])
+        self.assertNotIn(ap.OPINION_AGENTS[0], data["reason"])
+        code, data, out, err = self.stop(msg=self.Q)
+        st = self.state()
+        self.assertEqual((st["question"]["stage"], st["opinions_used"]), ("opinion", 1))
+        for name in ap.OPINION_AGENTS:
+            self.assertIn(name, data["reason"])
+        code, data, out, err = self.stop(msg="Took SQLite, as both reviewers advised. Going on.")
+        st = self.state()
+        self.assertNotIn("question", st)
+        self.assertEqual(st["status"], "on")
+        self.assertIn("Continue", data["reason"])
+
+    def test_settled_in_the_extra_turn(self):
+        self.arm()
+        self.stop(msg=self.Q)
+        self.stop(msg="Settled it from the docs: SQLite stays.")
+        st = self.state()
+        self.assertNotIn("question", st)
+        self.assertEqual(st["opinions_used"], 0)
+
+    def test_a_user_message_closes_it(self):
+        self.arm()
+        self.stop(msg=self.Q)
+        self.prompt("keep sqlite")
+        self.assertNotIn("question", self.state())
+        self.stop(msg=self.Q)
+        self.assertEqual(self.state()["question"]["stage"], "grace")    # a new question, not a second opinion
+
+    def test_the_cap_per_run(self):
+        self.arm()
+        self.patch(opinions_used=3)
+        self.stop(msg=self.Q)
+        st = self.state()
+        self.assertEqual(st["status"], "blocked")
+        self.assertIn("no second opinion left", st["stop_reason"])
+
+    def test_off_switch_stops_at_once(self):
+        self.user_config({"second_opinion": False})
+        self.assertNotIn(ap.QUESTION_RULE.strip(), ctx_of(self.arm()))
+        self.stop(msg=self.Q)
+        st = self.state()
+        self.assertEqual(st["status"], "blocked")
+        self.assertIn("the model asks the user: Keep SQLite", st["stop_reason"])
+
+    def test_done_and_blocked_still_win(self):
+        self.arm()
+        self.stop(msg="AUTOPILOT: QUESTION Which one?\nAUTOPILOT: DONE")
+        self.assertEqual(self.state()["status"], "done")
+        self.arm()
+        self.stop(msg="AUTOPILOT: QUESTION Which one?\nAUTOPILOT: BLOCKED need the API key")
+        self.assertEqual(self.state()["status"], "blocked")
+
+    def test_background_work_comes_first(self):
+        self.arm()
+        code, data, out, err = self.stop(msg=self.Q, background_tasks=[{"id": "b1"}])
+        self.assertIsNone(data)
+        st = self.state()
+        self.assertEqual(st["status"], "on")
+        self.assertNotIn("question", st)
+
+    def test_the_deadline_comes_first(self):
+        self.arm()
+        self.patch(until=iso(ap.utcnow() - dt.timedelta(minutes=1)))
+        code, data, out, err = self.stop(msg=self.Q)
+        self.assertIn("deadline has passed", data["reason"])
+
+    def test_notify_and_status_name_it(self):
+        flag = os.path.join(self.tmp, "notified.txt")
+        self.user_config({"notify_command": '"%s" -c "import os; open(r\'%s\', \'w\').write(os.environ[\'AUTOPILOT_STATUS'
+                                            '\'])"' % (sys.executable, flag)})
+        self.arm()
+        self.stop(msg=self.Q)
+        text, end = "", time.time() + 10
+        while not text and time.time() < end:
+            time.sleep(0.2)
+            if os.path.exists(flag):
+                with open(flag, encoding="utf-8") as f:
+                    text = f.read()
+        self.assertEqual(text, "question")
+        status = ap.status_text(self.state(), ap.utcnow())
+        self.assertIn("Keep SQLite or move to Postgres?", status)
+        self.assertIn("one more turn", status)
+
+    def test_marker_forms(self):
+        for line in ("AUTOPILOT: QUESTION Which DB?", "**AUTOPILOT: QUESTION** Which DB?",
+                     "`AUTOPILOT: QUESTION` Which DB?", "- AUTOPILOT: QUESTION: Which DB?"):
+            m = ap.MARK_QUESTION.search(ap.tail_lines("Text.\n\n" + line))
+            self.assertTrue(m, line)
+            self.assertEqual(m.group(1).strip().strip("*_`").strip(), "Which DB?")
+        self.assertIsNone(ap.MARK_QUESTION.search(ap.tail_lines("Text.\n```\nAUTOPILOT: QUESTION in a fence\n```")))
+
+
+class PackagingFormat(unittest.TestCase):
+    def test_opinion_agents(self):
+        with open(os.path.join(ROOT, "plugins", "autopilot", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            plugin = json.load(f)
+        adir = os.path.join(ROOT, "plugins", "autopilot", "agents")
+        names = []
+        for fn in sorted(os.listdir(adir)):
+            with open(os.path.join(adir, fn), encoding="utf-8") as f:
+                head = dict(line.split(": ", 1) for line in f.read().split("---")[1].strip().splitlines())
+            self.assertEqual(head["name"], fn[:-3])
+            self.assertEqual(head["model"], "claude-" + fn[len("opinion-"):-3])
+            self.assertEqual((head["effort"], head["tools"]), ("max", "Read, Grep, Glob"))
+            names.append("%s:%s" % (plugin["name"], head["name"]))
+        self.assertEqual(tuple(names), ap.OPINION_AGENTS)    # the names the opinion step tells the model to call
+
+    def test_format_labels_match_the_stop_hook(self):
+        text = ap.read_text(os.path.join(ROOT, "plugins", "autopilot", "format", "answer-format.md"))
+        for label in ("**Needed from you:** nothing.", "▶ Next prompt:", "Needed from you = Нужно от тебя",
+                      "▶ Next prompt / none = ▶ Следующий промт / нет", "nothing = ничего"):
+            self.assertIn(label, text)
+        for msg in ("# T\n▶ x\n**Needed from you:** nothing.", "# T\n▶ x\n**Нужно от тебя:** ничего."):
+            self.assertTrue(ap.is_handoff(msg))
+            self.assertEqual(ap.handoff_need(msg), "")
+        for line in ("▶ Next prompt: none - the task is closed", "▶ Следующий промт: нет - задача закрыта"):
+            self.assertTrue(ap.NO_NEXT.search(line))
+        cfg = dict(ap.DEFAULTS, reinforcing_file=os.path.join(ROOT, "no-such-file.md"))
+        self.assertLess(ap.utf16_len(ap.format_text(cfg)), 8300)   # room for the arming text under 10,000
 
 
 if __name__ == "__main__":

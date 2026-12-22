@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.0 - 2026-12-22
+
+Final answers in a fixed two-halves format, and a second opinion instead of a stop when Claude has a question nobody
+answers.
+
+- While the autopilot is on, the final answer (the one that ends the run, or closes a task or a queued prompt) comes in
+  two halves: one for the next AI session (what was done and how it was checked, what is open, the next prompt's file,
+  key paths), then one for the user in plain words, with a ready-to-paste block that starts the next step and ends with
+  a reinforcing prompt: the user's own `~/.claude/reference/reinforcing-prompt.md` (or `reinforcing_file`), else the
+  plugin's default in English and Russian. The format comes with the arming, after each compaction and as a one-line
+  reminder in each continuation; it stays under Claude Code's 10,000-character limit for hook context. A stricter
+  format in the project's own instructions wins. `"answer_format": false` turns it off.
+- New marker `AUTOPILOT: QUESTION <the question>` for a decision Claude cannot settle from the code, the docs or the
+  task. The run does not stop: Claude gets one more turn (a message from the user closes the question); still open
+  after it, Claude asks two reviewer sub-agents that ship with the plugin, `autopilot:opinion-opus-4-6` and
+  `autopilot:opinion-opus-4-7` (Opus 4.6 and 4.7 at max effort, read-only tools), decides, and names the decision and
+  both verdicts in its final answer. At most 3 per arming (`opinion_max`); `"second_opinion": false` restores the old
+  stop. `notify_command` runs with the status `question`.
+- Behaviour change: a final answer whose "Needed from you" asks for something no longer stops the run at once; it is
+  handled as a question. Something only the user can do still ends the run through `AUTOPILOT: BLOCKED`.
+- `autopilot status` shows an open question; `autopilot doctor` checks the format files and names the reinforcing
+  block and the second-opinion setting.
+
 ## 1.0.4 - 2026-12-16
 
 Asking in plain words to turn the autopilot on again, in a chat whose run has ended, now reaches Claude with the way to

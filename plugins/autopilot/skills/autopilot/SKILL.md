@@ -37,10 +37,18 @@ deadline the user meant is ambiguous (11 in the morning or at night?), pick the 
 
 ## 2. While it is on
 
-- The user is away. Do not ask questions and do not use AskUserQuestion: decide, and write down what you decided.
+- The user is away. Do not stop to ask and do not use AskUserQuestion: decide, and write down what you decided.
 - When the whole task is finished, end your reply with the line `AUTOPILOT: DONE`.
 - When only the user can unblock you (a password, 2FA, a payment, a signature, an irreversible step you must not take
   alone), end with `AUTOPILOT: BLOCKED <what you need>`.
+- A hard decision you cannot settle from the code, the docs or the task: end with `AUTOPILOT: QUESTION <the question in
+  one line>`. The chat gets one more turn in case the user answers (work on what does not depend on it); if the
+  question is still open then, the plugin tells you to ask its two reviewer agents (`autopilot:opinion-opus-4-6`,
+  `autopilot:opinion-opus-4-7`) for a second opinion, and you decide. Unless the user's settings turn this off; then a
+  question stops the run like BLOCKED.
+- Your FINAL answer (the one that ends the run or closes a task) uses the two-halves answer format the plugin gives you
+  when it arms the chat: a half for the next AI session, then a half for the user, with a ready-to-paste block that
+  starts the next step. A stricter format in the project's own instructions wins.
 - Anything else you end with is followed by a continuation message from the plugin: keep going.
 - Waiting for a long job? Start it in the background (`run_in_background`, Monitor). A turn that ends while background
   work runs is not continued, and the job's notification wakes the chat. Never sleep in a loop.

@@ -25,7 +25,8 @@ import tempfile
 import time
 import traceback
 
-VERSION = "1.0.4"
+VERSION = "1.1.0"
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DEFAULTS = {
     "default_hours": 8,          # /autopilot with no deadline
@@ -49,10 +50,15 @@ DEFAULTS = {
     "max_wait_seconds": 3300,    # one wait inside the StopFailure hook (its timeout in hooks.json is 3600)
     "notify_command": None,      # a shell command run when the autopilot stops in a chat
     "keep_days": 14,             # finished chats' files are pruned after this many days
+    "answer_format": True,       # while on: final answers in two halves (FOR AI / FOR THE USER) with a reinforcing block
+    "reinforcing_file": None,    # that block's file (a ```text fence inside wins); default <claude dir>/reference/...
+    "second_opinion": True,      # a question still open after one more turn goes to two reviewer sub-agents
+    "opinion_max": 3,            # second opinions one arming may ask for; past it a question stops the run
 }
 
 MARK_DONE = re.compile(r"(?mi)^[ \t*_`#-]*AUTOPILOT:\s*DONE\b")
 MARK_BLOCKED = re.compile(r"(?mi)^[ \t*_`#-]*AUTOPILOT:\s*BLOCKED\b[ \t:*_`-]*(.*)$")
+MARK_QUESTION = re.compile(r"(?mi)^[ \t*_`#-]*AUTOPILOT:\s*QUESTION\b[ \t:*_`-]*(.*)$")
 # The two-halves handoff format (plugin long-project-handoff): a final answer opens with a heading and carries a ▶ line.
 NEED_LABEL = re.compile(r"(?i)^[ \t*_#>-]*(?:Нужно от (?:тебя|вас)|Needed from you|Need from you)[ \t]*[:*_]*[ \t]*(.*)$")
 NOTHING = re.compile(r"(?i)^[\W_]*(?:(?:ничего|nothing)\b.*|(?:нет|none|no|n/?a)?[\W_]*)$")
@@ -137,12 +143,47 @@ RESUME_CMDS = {"resume", "unpause", "возобнови", "возобновит�
 HELP_CMDS = {"help", "-h", "--help", "помощь", "справка", "usage"}
 ARM_WORDS = {"on", "start", "enable", "вкл", "включи", "включить", "запусти", "go"}
 
-RULES = ("Rules while the user is away: do not ask questions and do not call AskUserQuestion - decide, and say what you "
+RULES = ("Rules while the user is away: do not stop to ask and do not call AskUserQuestion - decide, and say what you "
          "decided. When the whole task is finished, end your reply with the line `AUTOPILOT: DONE`. If only the user "
          "can unblock you (a password, 2FA, a payment, a signature, an irreversible step you must not take alone), end "
-         "with `AUTOPILOT: BLOCKED <what you need>`. Waiting for a long job? Run it in the background "
+         "with `AUTOPILOT: BLOCKED <what you need>`.%s Waiting for a long job? Run it in the background "
          "(run_in_background or Monitor): a turn that ends while background work runs is not continued, and the job's "
          "notification wakes the chat. Compaction is handled for you: never stop to ask for /compact.")
+QUESTION_RULE = (" Only a hard decision you cannot settle from the code, the docs or the task may end your reply with "
+                 "`AUTOPILOT: QUESTION <the question in one line>`: the chat works one more turn in case the user "
+                 "answers, then two reviewer sub-agents give a second opinion and you decide.")
+# 1.1.0: the plugin's own reviewer agents (plugins/autopilot/agents/), called by their plugin-scoped names.
+OPINION_AGENTS = ("autopilot:opinion-opus-4-6", "autopilot:opinion-opus-4-7")
+QUESTION_TEXT = ("Your reply asks the user: «%s». The user is away and has not answered. Do not wait: in this "
+                 "one turn, work on whatever does not depend on the answer. If only the user can give it (a password, "
+                 "2FA, a payment, a signature, a physical device, an irreversible step you must not take alone), end "
+                 "with `AUTOPILOT: BLOCKED <what you need>` instead. If you can settle it yourself after all, do, say "
+                 "what you decided, and go on. If it is still open when this turn ends, end your reply with the line "
+                 "`AUTOPILOT: QUESTION <the question in one line>`: the plugin then asks two reviewer sub-agents for a "
+                 "second opinion.")
+OPINION_TEXT = ("Your question is still open after one more turn, and the user has not answered: «%s». Get a "
+                "second opinion now instead of waiting:\n"
+                "1. If only the user can do it (a password, 2FA, a payment, a signature, a physical device, an "
+                "irreversible step you must not take alone), end with `AUTOPILOT: BLOCKED <what you need>` and stop.\n"
+                "2. Write a short brief: the question, the options and their trade-offs, the facts and constraints you "
+                "know, and the full paths of the files that matter - files inside the project only; no secrets, keys or "
+                "personal data.\n"
+                "3. In ONE message start two Agent tool calls with that brief, subagent_type `%s` and `%s`, and wait for "
+                "both answers.\n"
+                "4. Take the answer they agree on, or the better-argued one; never take a step either reviewer calls "
+                "unsafe or irreversible. A reviewer that fails to start (its model is not available to this account) is "
+                "skipped; if neither answers, decide yourself.\n"
+                "5. Name the decision and each reviewer's verdict under «Decided on my own» in your final "
+                "answer, then go on with the task. Do not ask this question again.")
+FORMAT_REMINDER = ("Your FINAL answer (the one that ends the run, or closes a task or a queue prompt) uses the two-halves "
+                   "answer format the plugin gave you: \U0001F916 FOR AI, then \U0001F464 FOR THE USER, with the "
+                   "reinforcing block in «How to start».")
+FORMAT_LIMIT = 9800          # a hook's additionalContext is cut at 10,000 characters (UTF-16 units, as Claude Code counts)
+REINFORCING_INLINE = 2000    # a longer reinforcing block of the user's own is named by its path instead
+
+
+def rules(cfg):
+    return RULES % (QUESTION_RULE if cfg.get("second_opinion") else "")
 
 
 # ---------------------------------------------------------------- time
@@ -474,7 +515,7 @@ def project_config_path(project_dir):
 # A project's .claude/autopilot.json arrives with every clone of that project, so it must not run commands on this
 # machine or read files outside the project: those keys count only from the user's own config.json.
 USER_ONLY = ("notify_command",)
-PATH_KEYS = ("append_file", "queue")
+PATH_KEYS = ("append_file", "queue", "reinforcing_file")
 
 
 def _inside(path, root):
@@ -868,22 +909,80 @@ def handoff_need(msg):
     return "" if (not rest or NOTHING.match(rest)) else rest
 
 
-def append_text(cfg):
-    path = cfg.get("append_file")
-    if not path:
-        return ""
+def read_text(path):
+    """A text file as str with LF line ends, or None. UTF-16 with a BOM too: PowerShell 5's `>` and Out-File write it."""
     try:
         with open(os.path.expanduser(path), "rb") as f:
             data = f.read(1 << 20)
     except (OSError, ValueError, TypeError):
-        return ""
+        return None
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = data.decode("utf-16", "replace")          # PowerShell 5's `>` and Out-File write UTF-16
+        text = data.decode("utf-16", "replace")
     else:
         text = data.decode("utf-8-sig", "replace")
-    text = text.replace("\r\n", "\n")
+    return text.replace("\r\n", "\n")
+
+
+def text_fence(text):
+    """The first ```text fence of a file, else the whole file."""
     m = re.search(r"```text\n(.*?)\n```", text, re.S)
-    return (m.group(1) if m else text).strip()[:6000]
+    return (m.group(1) if m else text).strip()
+
+
+def append_text(cfg):
+    path = cfg.get("append_file")
+    text = read_text(path) if path else None
+    return text_fence(text)[:6000] if text else ""
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def claude_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def reinforcing_block(cfg):
+    """(text, path) of the user's own reinforcing block - the ```text fence of `reinforcing_file`, else of
+    <claude dir>/reference/reinforcing-prompt.md - or (None, None) when there is none."""
+    path = cfg.get("reinforcing_file") or os.path.join(claude_dir(), "reference", "reinforcing-prompt.md")
+    text = read_text(path)
+    text = text_fence(text) if text else ""
+    return (text, path) if text else (None, None)
+
+
+def format_text(cfg):
+    """The answer format the model gets while the autopilot is on (format/answer-format.md), and the reinforcing block
+    its «How to start» carries: the user's own, or the plugin's default in English and Russian. Sized to fit a hook's
+    10,000-character context with the arming text around it (a test pins that)."""
+    body = read_text(os.path.join(PLUGIN_ROOT, "format", "answer-format.md"))
+    if not body:
+        return ""
+    own, path = reinforcing_block(cfg)
+    if own and utf16_len(own) <= REINFORCING_INLINE:
+        tail = ("The reinforcing block is the user's own (from %s); copy it verbatim after the trigger line:\n```text\n%s"
+                "\n```" % (path, own))
+    elif own:
+        tail = ("The reinforcing block is the user's own: the ```text fence in %s, too long to repeat here. Copy it "
+                "verbatim after the trigger line." % path)
+    else:
+        default = read_text(os.path.join(PLUGIN_ROOT, "format", "reinforcing-default.md")) or ""
+        tail = ("The reinforcing block is the plugin's default: take the one in the user's language and copy it verbatim "
+                "after the trigger line.\n" + default.strip())
+    return body.strip() + "\n\n" + tail
+
+
+def with_format(text, cfg, st):
+    """`text` and the answer format, when it is on; notes in the state that the model has it. Past the hook's size cap
+    the format is left out (not cut): the next continuation, which has no such cap, carries it."""
+    if not cfg.get("answer_format"):
+        return text
+    fmt = format_text(cfg)
+    if fmt and utf16_len(text) + 2 + utf16_len(fmt) <= FORMAT_LIMIT:
+        st["format_sent"] = True
+        return text + "\n\n" + fmt
+    return text
 
 
 # ---------------------------------------------------------------- state helpers
@@ -924,7 +1023,8 @@ def arm(sid, cfg, until, kind, goal="", queue=None, max_turns=None, compact_gate
           "queue_trusted": queue is not None or "queue" not in (cfg.get("_project_keys") or ()),
           "queue_path": None, "queue_resolved": False, "max_turns": int(max_turns or cfg["max_turns"]), "turns": 0,
           "no_progress": 0, "errors_in_row": 0, "wrapup_sent": False, "boundary_at": iso(now), "dispatched": [],
-          "source": source, "project_dir": project_dir, "compact_gate": compact_gate, "defers": 0}
+          "source": source, "project_dir": project_dir, "compact_gate": compact_gate, "defers": 0,
+          "format_sent": False, "opinions_used": 0}
     st.update(keep)
     if transcript_path:
         st["transcript_path"] = transcript_path
@@ -1095,16 +1195,25 @@ def continuation(st, cfg, kind, now, prompt=None):
         parts.append("The deadline has passed. Do not start anything new: bring the work to a safe stopping point, write "
                      "a short summary of what is done and what is left%s, and end your reply with the line "
                      "`AUTOPILOT: DONE`." % (" (and update the queue file)" if st.get("queue_path") else ""))
+    elif kind == "question":
+        parts.append(QUESTION_TEXT % (st.get("question") or {}).get("text", "?"))
+    elif kind == "opinion":
+        parts.append(OPINION_TEXT % (((st.get("question") or {}).get("text", "?"),) + OPINION_AGENTS))
     else:
         parts.append("Continue %s. If it is finished, end your reply with the line `AUTOPILOT: DONE`." % next_step(st))
     if kind != "wrapup":
-        parts.append(RULES)
+        parts.append(rules(cfg))
         left = (until - now).total_seconds() if until else None
         if left is not None and left <= float(cfg["wrapup_minutes"]) * 60:
             parts.append("Less than %s is left: aim for a safe stopping point." % span(left))
     extra = append_text(cfg)
     if extra:
         parts.append(extra)
+    if cfg.get("answer_format"):
+        fmt = "" if st.get("format_sent") else format_text(cfg)
+        if fmt:
+            st["format_sent"] = True        # a Stop hook's reason has no size cap: the whole format goes here
+        parts.append(fmt or FORMAT_REMINDER)
     return "\n\n".join(parts)
 
 
@@ -1126,6 +1235,14 @@ def status_text(st, now=None):
     if st.get("stalled_at"):
         lines.append("  STALLED  waiting for a permission prompt since %s: %s"
                      % (local_label(parse_iso(st["stalled_at"]), now), st.get("stalled_msg") or ""))
+    q = st.get("question")
+    if q and st.get("status") == "on":
+        lines.append("  question %s (asked %s; %s)" % (q.get("text") or "?", local_label(parse_iso(q.get("asked_at")),
+                                                                                         now),
+                                                      "second opinion asked" if q.get("stage") == "opinion"
+                                                      else "one more turn before a second opinion"))
+    if st.get("opinions_used"):
+        lines.append("  opinions %s second opinion(s) asked in this run" % st["opinions_used"])
     if st.get("status") != "on" and st.get("stop_reason"):
         lines.append("  stopped  %s: %s" % (local_label(parse_iso(st.get("stopped_at")), now), st["stop_reason"]))
     return "\n".join(lines)
@@ -1160,12 +1277,17 @@ def hook_stop(inp):
     b = MARK_BLOCKED.search(end)
     if b:
         return finish(st, cfg, "blocked", (b.group(1).strip() or "no reason given")[:300])
+    q = MARK_QUESTION.search(end)
+    question = (q.group(1).strip().strip("*_`").strip() or "(see the reply)") if q else None
+    asker = "the model asks the user"
     if is_handoff(msg):
         need = handoff_need(msg)
-        if need:
-            return finish(st, cfg, "blocked", "the final answer asks the user: %s" % need[:300])
-        if NO_NEXT.search(msg):
+        if need and not question:
+            question, asker = need, "the final answer asks the user"
+        if not question and NO_NEXT.search(msg):
             return finish(st, cfg, "done", "the final answer says there is no next prompt")
+    if question and not cfg["second_opinion"]:
+        return finish(st, cfg, "blocked", "%s: %s" % (asker, question[:300]))
     until = parse_iso(st.get("until"))
     if until and now >= until:
         if background:
@@ -1181,6 +1303,9 @@ def hook_stop(inp):
         save_state(st)
         log(sid, "stop-allow", why="background work or a scheduled wakeup will resume the chat")
         return 0
+    step = question_step(st, cfg, question, now)
+    if step is not None:
+        return step
     since = parse_iso(st.get("last_continue_at"))
     user_at = parse_iso(st.get("last_user_at"))
     if since and not (user_at and user_at > since):
@@ -1217,14 +1342,38 @@ def hook_stop(inp):
     return _continue(st, cfg, "continue", now)
 
 
+def question_step(st, cfg, question, now):
+    """1.1.0. A reply that ends with AUTOPILOT: QUESTION (or a final answer whose «Needed from you» asks for something)
+    gets one more turn, in case the user answers; still open at the end of that turn, it goes to two reviewer
+    sub-agents. Any message from the user closes it (hook_prompt). None when there is nothing to do at this Stop."""
+    pend = st.get("question")
+    if pend and pend.get("stage") == "grace" and question:
+        pend.update(stage="opinion", text=question[:500], opinion_at=iso(now))
+        st["opinions_used"] = int(st.get("opinions_used", 0)) + 1
+        log(st.get("session_id"), "opinion", n=st["opinions_used"], question=question[:200])
+        return _continue(st, cfg, "opinion", now)
+    st.pop("question", None)          # settled in the extra turn, or the turn after the second opinion
+    if not question:
+        return None
+    used = int(st.get("opinions_used", 0))
+    if used >= int(cfg["opinion_max"]):
+        return finish(st, cfg, "blocked", "the model asks the user: %s (no second opinion left in this run: %d of %d "
+                                          "used)" % (question[:300], used, int(cfg["opinion_max"])))
+    st["question"] = {"text": question[:500], "asked_at": iso(now), "stage": "grace"}
+    log(st.get("session_id"), "question", question=question[:200])
+    run_notify(cfg, st, "question", question[:300])
+    return _continue(st, cfg, "question", now)
+
+
 def _continue(st, cfg, kind, now, prompt=None):
     st["turns"] = int(st.get("turns", 0)) + 1
     st["last_continue_at"] = iso(now)
     st["boundary_at"] = iso(now)
     st["defers"] = 0
+    reason = continuation(st, cfg, kind, now, prompt)     # notes in the state whether the format went with it
     save_state(st)
     log(st.get("session_id"), "continue", kind=kind, n=st["turns"], prompt=prompt)
-    emit_json({"decision": "block", "reason": continuation(st, cfg, kind, now, prompt)})
+    emit_json({"decision": "block", "reason": reason})
     return 0
 
 
@@ -1300,9 +1449,17 @@ def hook_sessionstart(inp):
                                                                                                     next_step(st))
         else:
             what = "This chat was resumed with the autopilot on: it continues %s." % next_step(st)
-        return context("SessionStart", "AUTOPILOT is ON in this chat until %s (continuation %s of %s). %s %s"
-                       % (local_label(parse_iso(st.get("until")), now), st.get("turns", 0), st.get("max_turns"),
-                          what, RULES))
+        if st.get("question"):
+            what += " Your question is still open: «%s»." % st["question"].get("text", "?")[:300]
+        cfg = load_config(project_dir_of(inp, st))
+        text = ("AUTOPILOT is ON in this chat until %s (continuation %s of %s). %s %s"
+                % (local_label(parse_iso(st.get("until")), now), st.get("turns", 0), st.get("max_turns"), what,
+                   rules(cfg)))
+        if inp.get("source") == "compact":
+            st["format_sent"] = False          # the summary may have dropped it: given here, or with the next turn
+            text = with_format(text, cfg, st)
+            save_state(st)
+        return context("SessionStart", text)
     stopped = parse_iso(st.get("stopped_at"))
     if stopped and (now - stopped).total_seconds() < 48 * 3600:
         return context("SessionStart", "AUTOPILOT is %s in this chat since %s: %s. A summary that says it is on is out "
@@ -1356,7 +1513,7 @@ def hook_stopfailure(inp, sleep=time.sleep):
         if not _still_wanted(sid, now, tp):
             return 0
         sys.stderr.write("AUTOPILOT: the last turn hit a usage limit (%s); waited %d s. %s\n"
-                         % (text[:160], wait, _rewake_tail(st)))
+                         % (text[:160], wait, _rewake_tail(st, cfg)))
         log(sid, "rewake", limit=True)
         return 2
     n = int(st.get("errors_in_row", 0)) + 1
@@ -1371,15 +1528,15 @@ def hook_stopfailure(inp, sleep=time.sleep):
     if not _still_wanted(sid, now, tp):
         return 0
     sys.stderr.write("AUTOPILOT: the last turn ended on an API error (%s); waited %d s (attempt %d of %d). %s\n"
-                     % (err, wait, n, cfg["error_cap"], _rewake_tail(st)))
+                     % (err, wait, n, cfg["error_cap"], _rewake_tail(st, cfg)))
     log(sid, "rewake", error=err, n=n)
     return 2
 
 
-def _rewake_tail(st):
+def _rewake_tail(st, cfg):
     """What a woken chat is told: the work survives a compaction that happened during the wait only if it is named."""
     return ("The user is away until %s: continue %s from where it stopped. %s"
-            % (local_label(parse_iso(st.get("until"))), next_step(st), RULES))
+            % (local_label(parse_iso(st.get("until"))), next_step(st), rules(cfg)))
 
 
 def _still_wanted(sid, failed_at, transcript_path):
@@ -1482,8 +1639,13 @@ def hook_prompt(inp):
                                                "message; nothing will continue the chat by itself." % word,
                            systemMessage="Autopilot %s in this chat (your message). /autopilot resume turns it back "
                                          "on until the same deadline." % word)
+        if st.pop("question", None):           # the user is back: their message settles or replaces the open question
+            log(sid, "question-closed", why="the user's message")
+        text = on_note(st, now)
+        if not st.get("format_sent"):          # e.g. the task typed after a task-less /autopilot 2h
+            text = with_format(text, cfg, st)
         save_state(st)
-        return context("UserPromptSubmit", on_note(st, now))
+        return context("UserPromptSubmit", text)
     if st.get("resume_on_prompt") and not stop_request(p):
         until = parse_iso(st.get("until"))
         if until and now < until:
@@ -1551,18 +1713,21 @@ def slash(sid, args, inp):
     st = arm(sid, cfg, until, kind, goal=task, source="slash", project_dir=pdir,
              transcript_path=inp.get("transcript_path"))
     st["last_user_at"] = iso(now)
-    save_state(st)
     line = "Autopilot ON in this chat until %s; at most %s continuations." % (local_label(until, now), st["max_turns"])
     if st.get("queue_path"):
         line += " Queue: %s." % st["queue_path"]
     if not task:
+        save_state(st)
         return _block(line + " Now send the task (or \"continue\"): the chat keeps working until it is done or the "
                              "deadline.")
-    return context("UserPromptSubmit",
-                   "AUTOPILOT is ON in this chat until %s - the plugin's hook armed it from the user's /autopilot "
-                   "command, so do not run the autopilot CLI again. The task: %s. %s" % (local_label(until, now), task,
-                                                                                        RULES),
-                   systemMessage=line)
+    # The model reads the user's whole message anyway: a long task is not repeated here, so the answer format fits
+    # under the hook's 10,000-character cap.
+    echo = task if len(task) <= 300 else task[:300].rstrip() + "... (the rest is in the user's message)"
+    text = with_format("AUTOPILOT is ON in this chat until %s - the plugin's hook armed it from the user's /autopilot "
+                       "command, so do not run the autopilot CLI again. The task: %s. %s"
+                       % (local_label(until, now), echo, rules(cfg)), cfg, st)
+    save_state(st)
+    return context("UserPromptSubmit", text, systemMessage=line)
 
 
 def hook_notification(inp):
@@ -1654,6 +1819,12 @@ def cmd_on(args):
              (" Queue: %s." % st["queue_path"]) if st.get("queue_path") else ""))
     print("It stops at the deadline, on AUTOPILOT: DONE or AUTOPILOT: BLOCKED in a reply, or after %s turns in a row "
           "without a successful tool call. Off: autopilot off" % cfg["no_progress_cap"])
+    # The model that armed it from the Bash tool (a pipe, not a terminal) reads the answer format now, in case the task
+    # ends in this very turn. A person at a terminal is spared it; either way the first continuation carries it, since
+    # nothing here can tell who read this output (format_sent stays False).
+    fmt = format_text(cfg) if cfg.get("answer_format") and not sys.stdout.isatty() else ""
+    if fmt:
+        print("\n" + fmt)
     return 0
 
 
@@ -1790,6 +1961,19 @@ def cmd_doctor(args):
                      "For compaction between tasks set \"autoCompactWindow\": 250000 (README, 'Compaction').")
     for path in legacy:
         warn("%s has its own autopilot hooks besides this plugin: both would run - remove one" % path)
+    cfg = load_config(cwd)
+    if not cfg.get("answer_format"):
+        ok("answer format: off (answer_format is false)")
+    elif not format_text(cfg):
+        warn("answer format: %s is missing or unreadable - reinstall the plugin"
+             % os.path.join(PLUGIN_ROOT, "format", "answer-format.md"))
+    else:
+        own, path = reinforcing_block(cfg)
+        ok("answer format: on; reinforcing block %s" % (("from " + path) if own else "the plugin's default"))
+        if cfg.get("reinforcing_file") and not own:
+            warn("reinforcing_file %s is missing or empty: the plugin's default block is used" % cfg["reinforcing_file"])
+    ok("second opinion: %s" % (("on, at most %s per run (agents %s)" % (cfg["opinion_max"], ", ".join(OPINION_AGENTS)))
+                               if cfg.get("second_opinion") else "off (a question stops the run)"))
     for key in project_overrides_refused(cwd):
         warn("%s sets %s, which is ignored there: a project's file cannot run commands or read files outside the "
              "project. Put it in %s" % (project_config_path(cwd), key, os.path.join(home(), "config.json")))

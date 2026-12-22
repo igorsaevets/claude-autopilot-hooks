@@ -85,7 +85,7 @@ autopilot off
 ## 何时停止
 
 - **截止时间。** 到截止时间后，它会再要一条最后的回复：把工作推进到安全的节点并做总结，然后自行关闭。用 `"wrapup": false` 可以关掉这条收尾回复。
-- **模型表示已完成或卡住。** 以 `AUTOPILOT: DONE` 这一行结尾的回复会结束运行。以 `AUTOPILOT: BLOCKED <需要什么>` 结尾的回复会让它停下，直到你回来。这些标记只在回复的最后几行、且不在代码块和 `>` 引用中时才算数，所以被引用的标记不会让它停止。
+- **模型表示已完成或卡住。** 以 `AUTOPILOT: DONE` 这一行结尾的回复会结束运行。以 `AUTOPILOT: BLOCKED <需要什么>` 结尾的回复会让它停下，直到你回来。这些标记只在回复的最后几行、且不在代码块和 `>` 引用中时才算数，所以被引用的标记不会让它停止。模型自己无法决定的问题不会让运行立即停止：见[问题与第二意见](#问题与第二意见)。
 - **没有进展。** 连续三个被继续的轮次都没有一次成功的工具调用（`no_progress_cap`）。
 - **预算。** 每次开启最多 200 次继续（`max_turns`）。
 - **队列已空**（队列模式，见下文）。
@@ -94,15 +94,31 @@ autopilot off
 
 自动驾驶开启时你发了消息，Claude 会先回答，之后自动驾驶继续，除非这条消息让它停止了。按 Esc 只会中断当前回复，不会关闭自动驾驶：对话会等你，你的下一条消息得到回答后运行会继续，除非那条消息要求停止。如果一个轮次结束时还有后台任务在运行（`run_in_background`、Monitor），它不会继续这个轮次；后台任务的通知会唤醒对话。此时标记、截止时间和继续次数上限照样生效；如果已过截止时间，自动驾驶会直接关闭，不再要收尾回复。
 
+## 最终回复
+
+你回来时读的是一段无人值守运行的结果，所以自动驾驶开启期间，最终回复（结束运行、或完成一个任务或队列提示词的那条回复）分为两半：一半给下一个 AI 会话（做了什么、如何验证、还有什么没做、下一个提示词的文件、关键路径），另一半用通俗的话给你（改了什么、结果在哪里、什么没做完、Claude 自己做了哪些决定、下一步是什么，以及一段可直接粘贴、用来启动下一步的文本块）。中间的进度回复保持简短。项目自己的 `CLAUDE.md`、规则或输出风格中更严格的格式优先。
+
+这段可粘贴的文本块以“强化提示词”结尾：如果你有 `~/.claude/reference/reinforcing-prompt.md`（或在 `reinforcing_file` 中指定的文件），就使用其中的 `text` 代码块，否则使用插件自带的英文和俄文版本。格式在开启时发送，每次压缩后再发送一次，并在每条继续消息中以一行提醒出现。`"answer_format": false` 可以关闭它。
+
+## 问题与第二意见
+
+当 Claude 遇到无法根据代码、文档或任务自行决定的问题时，它会以 `AUTOPILOT: QUESTION <问题>` 这一行结束回复。如果最终回复中的“Needed from you”（需要你做的事）提出了请求，也按同样方式处理。运行不会停止：
+
+1. **再多一个轮次。** Claude 先做不依赖答案的工作，以防你回来。你发来的任何消息都会关闭这个问题。只有你才能完成的事（密码、两步验证、付款、签名、不可逆的操作）会以 `BLOCKED` 结束运行。
+2. **第二意见。** 如果这一轮之后问题仍未解决，它会交给插件自带的两个评审子代理：`autopilot:opinion-opus-4-6` 和 `autopilot:opinion-opus-4-7`（Claude Opus 4.6 和 4.7，最高推理强度）。它们读取项目文件，不能做任何修改，并各自独立作答。
+3. **Claude 做出决定**：任何一位评审认为不安全或不可逆的步骤都不会执行；它会在最终回复的“Decided on my own”（自己做的决定）中写明决定和两份结论，然后继续工作。
+
+每次开启最多 3 次第二意见（`opinion_max`）；超过之后，问题会停止运行。如果你的账户无法使用某位评审的模型（`availableModels` 列表限制，或提供商没有 Opus 4.6 或 4.7），该评审会被跳过，Claude 根据已有的回答做决定。`"second_opinion": false` 让问题立即停止运行，与 1.1.0 之前相同。每个问题还会以状态 `question` 运行 `notify_command`。
+
 ## 工作原理
 
 六个 hook。在从未开启过自动驾驶的对话里，它们什么都不做，只有一个例外：消息里出现 autopilot 一词（或俄文 автопилот）时，模型会收到一行说明，告诉它这里没有开启自动驾驶。在一次运行已经结束的对话里（完成、受阻、关闭、暂停），出现这个词的消息会告诉模型如何重新开启：这个对话的确切命令，旧截止时间未到时还有 `resume`。hook 自己从不开启自动驾驶，遇到停止或暂停请求时不发说明；在一直谈论自动驾驶的对话里，说明隔 30 分钟才会再出现，消息要求运行时（"again"、"until 7"、«снова»）则立即出现。
 
 | Hook | 自动驾驶开启时的作用 |
 |---|---|
-| `Stop` | 决定这个轮次能否结束。如果不能，就发送继续消息：截止时间、剩余时间、任务或队列中的提示词，以及规则（“不要提问，自己决定；完成时以 AUTOPILOT: DONE 结尾”）。 |
+| `Stop` | 决定这个轮次能否结束。如果不能，就发送继续消息：截止时间、剩余时间、任务或队列中的提示词，以及规则（“不要等待回答，自己决定；完成时以 AUTOPILOT: DONE 结尾”）。遇到问题时先多给一个轮次，然后进入第二意见步骤。 |
 | `PreCompact` | 让自动压缩在轮次之间进行，轮次进行中则推迟，但绝不超过 `ceiling_tokens`（460K）或模型窗口的 80%。出错后的恢复性压缩会立即执行（见[限制](#限制)），空闲 50 分钟后的压缩也会执行。它还会要求摘要保留自动驾驶的状态。 |
-| `SessionStart` | 在压缩或 `--resume` 之后，提醒模型自动驾驶仍在运行以及正在做什么。如果已经关闭，也会明确说明，避免摘要里残留的“开启”被当真。 |
+| `SessionStart` | 在压缩或 `--resume` 之后，提醒模型自动驾驶仍在运行、正在做什么，以及回复格式。如果已经关闭，也会明确说明，避免摘要里残留的“开启”被当真。 |
 | `StopFailure` | 等过失败的轮次（API 错误或用量限制），然后唤醒对话继续。 |
 | `UserPromptSubmit` | 处理 `/autopilot ...` 命令，不消耗模型 token；留意你消息中 “stop”“stop the autopilot”“pause” 这样的请求；自动驾驶开启时告诉 Claude 如何停止它。 |
 | `Notification` | 当 Claude 停在权限对话框前等待时，把运行标记为停滞（STALLED），并执行你的 `notify_command`。 |
@@ -173,12 +189,16 @@ Prompt: `prompts/next-task.md`
 | `error_cap` | 4 | 连续等待的 API 错误次数上限。 |
 | `limit_poll_hours` | 6 | 等待用量限制重置的最长时间。 |
 | `max_wait_seconds` | 3300 | 单次最长等待（hook 自身的超时是 3600 秒）。 |
-| `notify_command` | null | 自动驾驶停止或停滞时运行的 shell 命令。它会收到环境变量 `AUTOPILOT_STATUS`、`AUTOPILOT_REASON`、`AUTOPILOT_SESSION`、`AUTOPILOT_PROJECT`。只从 `~/.claude/autopilot/config.json` 读取。 |
+| `answer_format` | true | 最终回复分为两半并带强化提示词（[最终回复](#最终回复)）。 |
+| `reinforcing_file` | null | 强化提示词所在的文件；如果文件里有 `text` 代码块，则只使用该代码块。默认：存在时使用 `~/.claude/reference/reinforcing-prompt.md`，否则使用插件自带的版本。 |
+| `second_opinion` | true | 多给一个轮次后仍未解决的问题交给两个评审子代理（[问题与第二意见](#问题与第二意见)）。 |
+| `opinion_max` | 3 | 每次开启最多几次第二意见；超过后问题会停止运行。 |
+| `notify_command` | null | 自动驾驶停止或停滞、或模型提出问题时运行的 shell 命令。它会收到环境变量 `AUTOPILOT_STATUS`、`AUTOPILOT_REASON`、`AUTOPILOT_SESSION`、`AUTOPILOT_PROJECT`。只从 `~/.claude/autopilot/config.json` 读取。 |
 | `keep_days` | 14 | 结束的对话文件在这么多天后删除。 |
 
 类型不对的值（例如带引号的 `"false"` 或 `"7"`）会被忽略，改用默认值。`max_wait_seconds` 保持在 60 到 3300 之间，`keep_days` 至少为 1。
 
-项目 `autopilot.json` 中的相对路径从项目文件夹算起。项目文件会随项目的每一次克隆一起分发，所以它不能运行命令，也不能读取项目以外的文件：在项目文件里，`notify_command` 会被忽略，`append_file` 和 `queue` 只有指向项目内部时才生效。这些请在 `~/.claude/autopilot/config.json` 中设置。`autopilot doctor` 会列出每个被忽略的键。这条规则针对插件自己的文件；项目的 `.claude/settings.json` 可以定义自己的 hook，Claude Code 只有在你信任该项目之后才会运行它们。
+项目 `autopilot.json` 中的相对路径从项目文件夹算起。项目文件会随项目的每一次克隆一起分发，所以它不能运行命令，也不能读取项目以外的文件：在项目文件里，`notify_command` 会被忽略，`append_file`、`queue` 和 `reinforcing_file` 只有指向项目内部时才生效。这些请在 `~/.claude/autopilot/config.json` 中设置。`autopilot doctor` 会列出每个被忽略的键。这条规则针对插件自己的文件；项目的 `.claude/settings.json` 可以定义自己的 hook，Claude Code 只有在你信任该项目之后才会运行它们。
 
 `notify_command` 示例。`AUTOPILOT_*` 的值是来自对话的文本（`BLOCKED` 的原因就是模型自己写的），所以要把它们当作数据传递，不要拼进代码里。macOS：`osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Claude autopilot"' -e 'end run' "$AUTOPILOT_REASON"`。Linux：`notify-send "Claude autopilot" "$AUTOPILOT_REASON"`。Windows 上命令通过 `cmd.exe` 运行，它会把 `%AUTOPILOT_REASON%` 里的 `&` 当作第二条命令执行，所以请让 PowerShell 读取这个变量：`powershell -NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($env:AUTOPILOT_REASON, 'Claude autopilot')"`。
 
@@ -225,7 +245,7 @@ Claude Code 2.1.234 及以上版本本身就会等待 claude.ai 用量限制重�
 
 ### 要花多少钱？
 
-插件免费（MIT 许可证）。每个被继续的轮次都是普通的 Claude Code 轮次，所以会计入你的 Claude 订阅额度或 API 账单。设置更近的截止时间或更小的 `max_turns` 可以限制用量。
+插件免费（MIT 许可证）。每个被继续的轮次都是普通的 Claude Code 轮次，所以会计入你的 Claude 订阅额度或 API 账单。设置更近的截止时间或更小的 `max_turns` 可以限制用量。第二意见会运行两个最高推理强度的 Opus 子代理，比普通轮次更贵；`opinion_max` 限制每次开启最多几次，`"second_opinion": false` 可以关闭它。
 
 ### 让它无人值守运行安全吗？
 

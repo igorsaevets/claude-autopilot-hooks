@@ -113,7 +113,8 @@ autopilot off
   summarise it. Then it turns itself off. Turn this off with `"wrapup": false`.
 - **The model says it is done or stuck.** A reply that ends with the line `AUTOPILOT: DONE` finishes the run. A reply
   that ends with `AUTOPILOT: BLOCKED <what is needed>` stops it until you come back. The markers count only in the last
-  lines of a reply and outside code blocks and `>` quotes, so a quoted marker does not stop it.
+  lines of a reply and outside code blocks and `>` quotes, so a quoted marker does not stop it. A question the model
+  cannot settle does not stop it at once: see [Questions and the second opinion](#questions-and-the-second-opinion).
 - **No progress.** Three continued turns in a row without one successful tool call (`no_progress_cap`).
 - **Budget.** 200 continuations per arming (`max_turns`).
 - **The queue is empty**, in queue mode (below).
@@ -137,6 +138,39 @@ message is answered and then continued, unless it asks to stop. A turn that ends
 the chat. The markers, the deadline and the continuation budget still count at such a turn end; past the deadline
 the run turns off without a wrap-up turn.
 
+## The final answer
+
+You come back to an unattended run and read its result, so while the autopilot is on, the final answer (the one that
+ends the run, or closes a task or a queued prompt) comes in two halves: one for the next AI session (what was done and
+how it was checked, what is open, the next prompt's file, key paths), then one for you in plain words (what changed and
+where it is, what is not done, what Claude decided on its own, what comes next and a ready-to-paste block that starts
+it). Progress replies stay short. A stricter format in the project's own `CLAUDE.md`, rules or output style wins.
+
+The ready-to-paste block ends with a reinforcing prompt: the fenced `text` block of
+`~/.claude/reference/reinforcing-prompt.md` if you keep one (or the file you name in `reinforcing_file`), otherwise
+the plugin's default in English and Russian. The format comes with the arming, again after each compaction, and as a
+one-line reminder in each continuation. `"answer_format": false` turns it off.
+
+## Questions and the second opinion
+
+When Claude hits a decision it cannot settle from the code, the docs or the task, it ends its reply with
+`AUTOPILOT: QUESTION <the question>`. A final answer whose "Needed from you" asks for something counts the same way.
+The run does not stop:
+
+1. **One more turn.** Claude works on whatever does not depend on the answer, in case you come back. A message from
+   you closes the question. Something only you can do (a password, 2FA, a payment, a signature, an irreversible step)
+   ends the run as `BLOCKED` instead.
+2. **Second opinion.** Still open after that turn, the question goes to two reviewer sub-agents that ship with the
+   plugin, `autopilot:opinion-opus-4-6` and `autopilot:opinion-opus-4-7` (Claude Opus 4.6 and 4.7 at max effort). They
+   read the project's files, cannot change anything, and answer independently.
+3. **Claude decides**, never takes a step either reviewer calls unsafe or irreversible, names the decision and both
+   verdicts under "Decided on my own" in its final answer, and goes on.
+
+At most 3 second opinions per arming (`opinion_max`); past that a question stops the run. A reviewer whose model your
+account cannot use (an `availableModels` list, a provider without Opus 4.6 or 4.7) is skipped, and Claude decides with
+the answers it has. `"second_opinion": false` makes a question stop the run at once, as before 1.1.0. Each question
+also runs `notify_command` with the status `question`.
+
 ## How it works
 
 Six hooks. In a chat where the autopilot was never turned on they do nothing, except one: a message that mentions the
@@ -148,9 +182,9 @@ message asks for a run ("again", "until 7", «снова», «до утра»).
 
 | Hook | What it does while the autopilot is on |
 |---|---|
-| `Stop` | Decides whether the turn may end. If not, it sends the continuation: deadline, time left, the task or the queued prompt, and the rules ("don't ask questions, decide; end with AUTOPILOT: DONE"). |
+| `Stop` | Decides whether the turn may end. If not, it sends the continuation: deadline, time left, the task or the queued prompt, and the rules ("don't wait for answers, decide; end with AUTOPILOT: DONE"). After a question it gives one more turn, then the second-opinion step. |
 | `PreCompact` | Lets auto-compaction run at a turn boundary, and postpones it while a turn is in progress, but never past `ceiling_tokens` (460K) or 80% of the model's window. Recovery compaction after an error runs at once (see [Limits](#limits)), and so does compaction after 50 idle minutes. It also tells the summary to keep the autopilot's state. |
-| `SessionStart` | After a compaction or `--resume`, reminds the model that the autopilot is on and what it works on. If it is off, it says so, so a summary that still says "on" is not mistaken for the truth. |
+| `SessionStart` | After a compaction or `--resume`, reminds the model that the autopilot is on, what it works on, and the answer format. If it is off, it says so, so a summary that still says "on" is not mistaken for the truth. |
 | `StopFailure` | Waits out a failed turn (API error or usage limit), then wakes the chat to continue. |
 | `UserPromptSubmit` | Handles `/autopilot ...` without spending model tokens, notices a request such as "stop", "stop the autopilot" or "pause" in your messages, and tells Claude, while the autopilot is on, how to stop it. |
 | `Notification` | Marks the run as stalled when Claude is waiting on a permission prompt, and runs your `notify_command`. |
@@ -240,7 +274,11 @@ Settings are read in this order, later ones win:
 | `error_cap` | 4 | API errors in a row it waits out. |
 | `limit_poll_hours` | 6 | How long it waits for a usage limit to reset. |
 | `max_wait_seconds` | 3300 | Longest single wait (the hook's own timeout is 3600 s). |
-| `notify_command` | null | A shell command run when the autopilot stops or stalls. It gets `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. Read only from `~/.claude/autopilot/config.json`. |
+| `answer_format` | true | Final answers in two halves with a reinforcing block ([The final answer](#the-final-answer)). |
+| `reinforcing_file` | null | The reinforcing block's file; a fenced `text` block inside it is used instead of the whole file. Default: `~/.claude/reference/reinforcing-prompt.md` when it exists, else the plugin's own. |
+| `second_opinion` | true | A question left open after one more turn goes to two reviewer sub-agents ([Questions](#questions-and-the-second-opinion)). |
+| `opinion_max` | 3 | Second opinions per arming; past it a question stops the run. |
+| `notify_command` | null | A shell command run when the autopilot stops or stalls, or the model asks a question. It gets `AUTOPILOT_STATUS`, `AUTOPILOT_REASON`, `AUTOPILOT_SESSION`, `AUTOPILOT_PROJECT`. Read only from `~/.claude/autopilot/config.json`. |
 | `keep_days` | 14 | Finished chats' files are deleted after this many days. |
 
 A value of the wrong type, such as `"false"` or `"7"` in quotes, is ignored and the default applies.
@@ -248,7 +286,7 @@ A value of the wrong type, such as `"false"` or `"7"` in quotes, is ignored and 
 
 Relative paths in a project's `autopilot.json` are read from the project folder. A project's file arrives with every
 clone of that project, so it cannot run commands or read files elsewhere: there, `notify_command` is ignored, and
-`append_file` and `queue` count only when they point inside the project. Set those in
+`append_file`, `queue` and `reinforcing_file` count only when they point inside the project. Set those in
 `~/.claude/autopilot/config.json`. `autopilot doctor` names any key it ignored. This rule covers the plugin's own file;
 a project's `.claude/settings.json` can define hooks of its own, which Claude Code runs only after you trust the
 project.
@@ -333,7 +371,9 @@ No. The plugin makes no network calls of its own; its state and logs stay in `~/
 ### How much does it cost?
 
 The plugin is free (MIT). Every continued turn is an ordinary Claude Code turn, so it counts against your Claude plan
-or your API bill. A nearer deadline or a lower `max_turns` caps it.
+or your API bill. A nearer deadline or a lower `max_turns` caps it. A second opinion runs two Opus sub-agents at max
+effort, which costs more than an ordinary turn; `opinion_max` caps how many one arming may ask for, and
+`"second_opinion": false` turns them off.
 
 ### Is it safe to leave it running?
 
